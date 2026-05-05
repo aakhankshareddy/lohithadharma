@@ -107,6 +107,36 @@ export async function resolveGroqCredential(
 }
 
 /**
+ * Resolve Cerebras credential for an agent.
+ * Priority: agent.llmCredentialId → org default for cerebras → env.CEREBRAS_API_KEY
+ */
+export async function resolveCerebrasCredential(
+  organizationId: string,
+  credentialId?: string | null
+): Promise<ResolvedCredential> {
+  let config = await loadCredentialFromDb(credentialId);
+  if (!config) config = await loadDefaultForProvider(organizationId, "cerebras");
+
+  if (config?.apiKey) {
+    return {
+      apiKey: config.apiKey,
+      defaultModel: config.defaultModel,
+      source: "database"
+    };
+  }
+
+  if (env.CEREBRAS_API_KEY) {
+    return {
+      apiKey: env.CEREBRAS_API_KEY,
+      defaultModel: env.CEREBRAS_MODEL,
+      source: "env"
+    };
+  }
+
+  return { apiKey: "", source: "none" };
+}
+
+/**
  * Resolve the LLM credential for an agent based on its provider config.
  * Routes to the matching provider based on llmProvider. Defaults to OpenAI.
  */
@@ -117,6 +147,9 @@ export async function resolveLlmCredential(
 ): Promise<ResolvedCredential> {
   if (llmProvider === "groq") {
     return resolveGroqCredential(organizationId, credentialId);
+  }
+  if (llmProvider === "cerebras") {
+    return resolveCerebrasCredential(organizationId, credentialId);
   }
   if (llmProvider === "gemini") {
     return resolveGeminiCredential(organizationId, credentialId);
@@ -293,6 +326,9 @@ export async function resolveSttCredential(
   }
   if (sttProvider === "deepgram") {
     return resolveDeepgramCredential(organizationId, credentialId);
+  }
+  if (sttProvider === "sarvam") {
+    return resolveSarvamCredential(organizationId, credentialId);
   }
   return { apiKey: "", source: "none" };
 }

@@ -28,6 +28,8 @@ const envSchema = z.object({
   OPENAI_MODEL: z.string().optional(),
   GROQ_API_KEY: z.string().optional(),
   GROQ_MODEL: z.string().optional(),
+  CEREBRAS_API_KEY: z.string().optional(),
+  CEREBRAS_MODEL: z.string().optional(),
   CARTESIA_API_KEY: z.string().optional(),
   CARTESIA_DEFAULT_VOICE_ID: z.string().optional(),
   CARTESIA_STT_MODEL: z.string().optional(),

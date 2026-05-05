@@ -16,6 +16,7 @@ import {
 const PROVIDERS: { id: AiProvider; label: string; description: string }[] = [
   { id: "openai", label: "OpenAI", description: "LLM for agent responses (GPT-4o-mini, GPT-4o, etc.)" },
   { id: "groq", label: "Groq", description: "Low-latency LLM (llama-3.1-8b-instant, llama-3.3-70b-versatile, etc.)" },
+  { id: "cerebras", label: "Cerebras", description: "Fastest LLM (~2,200 tok/s on llama3.1-8b — wafer-scale chips)" },
   { id: "cartesia", label: "Cartesia", description: "STT (ink-whisper) + TTS (sonic-2)" },
   { id: "elevenlabs", label: "ElevenLabs", description: "TTS with premium voices" },
   { id: "deepgram", label: "Deepgram", description: "STT (nova-3, nova-2)" },
@@ -272,7 +273,10 @@ export function AiCredentialsManager() {
                 />
               </label>
 
-              {(editingForm.provider === "openai" || editingForm.provider === "groq" || editingForm.provider === "deepgram") && (
+              {(editingForm.provider === "openai" ||
+                editingForm.provider === "groq" ||
+                editingForm.provider === "cerebras" ||
+                editingForm.provider === "deepgram") && (
                 <label className="field" style={{ gridColumn: "span 2" }}>
                   <span>Default Model</span>
                   <Input
@@ -283,9 +287,25 @@ export function AiCredentialsManager() {
                         ? "gpt-4o-mini"
                         : editingForm.provider === "groq"
                         ? "llama-3.1-8b-instant"
+                        : editingForm.provider === "cerebras"
+                        ? "llama3.1-8b"
                         : "nova-3"
                     }
                   />
+                </label>
+              )}
+
+              {editingForm.provider === "deepgram" && (
+                <label className="field" style={{ gridColumn: "span 2" }}>
+                  <span>STT Model (shown in Agent dropdown)</span>
+                  <Input
+                    value={editingForm.sttModel}
+                    onChange={(e) => setEditingForm({ ...editingForm, sttModel: e.target.value })}
+                    placeholder="e.g. nova-2-phonecall, nova-3, nova-2"
+                  />
+                  <small style={{ color: "#94a3b8" }}>
+                    Add a model here to make it selectable in the Agent → Audio tab.
+                  </small>
                 </label>
               )}
 

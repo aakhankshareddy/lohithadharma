@@ -56,7 +56,7 @@ export class DeepgramService {
       sample_rate: "8000",
       channels: "1",
       model,
-      language: "en",
+      language: "en-IN",
       interim_results: "true",
       endpointing: String(epMs),
       smart_format: "true",

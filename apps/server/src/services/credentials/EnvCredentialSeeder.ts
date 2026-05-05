@@ -62,6 +62,25 @@ export async function seedEnvCredentialsForOrganization(organizationId: string):
     console.log(`[EnvSeeder] Seeded Groq credential for org ${organizationId}`);
   }
 
+  // ─── Cerebras ───
+  if (!existingProviders.has("cerebras") && env.CEREBRAS_API_KEY) {
+    const config: CredentialConfig = {
+      apiKey: env.CEREBRAS_API_KEY,
+      defaultModel: env.CEREBRAS_MODEL || "llama3.1-8b"
+    };
+    await prisma.aiCredential.create({
+      data: {
+        organizationId,
+        provider: "cerebras",
+        name: "Default (from .env)",
+        credentialsEncrypted: encryptJson(config),
+        isDefault: true
+      }
+    });
+    seededCount++;
+    console.log(`[EnvSeeder] Seeded Cerebras credential for org ${organizationId}`);
+  }
+
   // ─── Cartesia ───
   if (!existingProviders.has("cartesia") && env.CARTESIA_API_KEY) {
     const config: CredentialConfig = {

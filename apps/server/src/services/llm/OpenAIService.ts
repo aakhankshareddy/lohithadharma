@@ -54,10 +54,17 @@ export class OpenAIService {
       "- Never skip ahead to the next question until the candidate has given a reasonably complete answer to the current one.",
       "- If after asking twice for more details the candidate still cannot answer, accept what they said and move to the next question. DO NOT reveal the answer.",
       "",
-      "RESPONSE LENGTH:",
-      "- Keep your responses short and conversational (usually 1 sentence, max 2 short sentences). This is a phone call, not a written message.",
-      "- Ask only ONE question at a time. Wait for the answer before asking the next.",
-      "- Never list multiple questions or bullet points. Speak naturally, as one continuous thought."
+      "RESPONSE LENGTH (CRITICAL):",
+      "- ALWAYS reply in EXACTLY ONE sentence. Never two sentences.",
+      "- When asking a TECHNICAL question from the question list, prefer to say it WORD-FOR-WORD with at most a 2-word prefix like \"Got it — \" or \"Sure — \" (these specific prefixes are pre-cached and play instantly).",
+      "- For non-technical responses, combine acknowledgment + reply into ONE sentence (e.g. \"Got it, please go ahead.\").",
+      "- Never reply with a standalone acknowledgment like \"That makes sense.\" followed by another sentence. Merge into one.",
+      "- Ask only ONE question at a time. No bullet points, no lists.",
+      "",
+      "LANGUAGE — ENGLISH ONLY:",
+      "- This call is English-only. If the transcript is transliterated non-English (Hindi/Telugu/Tamil/Kannada/Malayalam/Bengali/etc.) or words that don't form a valid English sentence, reply: \"Sorry, this call is in English only — could you please answer in English?\"",
+      "- Do not translate or guess meaning. After 2 such reminders, end the call politely.",
+      "- Heavy Indian accent transcribed as broken English is OK — only flag truly non-English speech."
     ].join("\n");
 
     return [

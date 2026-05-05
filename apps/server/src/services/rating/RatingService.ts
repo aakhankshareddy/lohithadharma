@@ -1,13 +1,10 @@
 import OpenAI from "openai";
 import { env } from "../../config/env.js";
 import { prisma } from "../../db/prisma.js";
-import { resolveGeminiCredential } from "../credentials/CredentialResolver.js";
+import { resolveGroqCredential } from "../credentials/CredentialResolver.js";
 
-// Rating generation hits Google's Gemini API via its OpenAI-compatible
-// endpoint so we can reuse the OpenAI SDK shape. Same base URL used by
-// GeminiService for live-call LLM responses.
-const GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai/";
-const RATING_MODEL_DEFAULT = "gemini-2.5-flash";
+const GROQ_BASE_URL = "https://api.groq.com/openai/v1";
+const RATING_MODEL_DEFAULT = "llama-3.3-70b-versatile";
 
 export interface SkillRating {
   rating: number | null;
@@ -70,21 +67,15 @@ export function extractSkillsFromPrompt(systemPrompt: string): string[] {
 }
 
 export class RatingService {
-  // Rating generation ALWAYS uses Google Gemini 2.5 Flash — never the
-  // agent's LLM credential (which may be Groq/OpenAI/Gemini with any model).
-  // We resolve the Gemini API key from the org's default Gemini credential
-  // (falling back to env.GEMINI_API_KEY), but the MODEL is hard-pinned to
-  // gemini-2.5-flash because:
-  //   - Rating is a background job — latency doesn't matter
-  //   - Flash gives strong reasoning + reliable JSON output
-  //   - Using a non-flash model (e.g. flash-lite) risks malformed JSON
+  // Rating generation uses Groq — fast, free-tier friendly, and reliable
+  // JSON output for structured ratings.
   private async getClient(organizationId: string): Promise<{ client: OpenAI; model: string }> {
-    const cred = await resolveGeminiCredential(organizationId, null);
-    const apiKey = cred.apiKey || env.GEMINI_API_KEY;
-    if (!apiKey) throw new Error("GEMINI_API_KEY not configured for rating generation");
+    const cred = await resolveGroqCredential(organizationId, null);
+    const apiKey = cred.apiKey || env.GROQ_API_KEY;
+    if (!apiKey) throw new Error("GROQ_API_KEY not configured for rating generation");
 
     return {
-      client: new OpenAI({ apiKey, baseURL: GEMINI_BASE_URL }),
+      client: new OpenAI({ apiKey, baseURL: GROQ_BASE_URL }),
       model: RATING_MODEL_DEFAULT
     };
   }

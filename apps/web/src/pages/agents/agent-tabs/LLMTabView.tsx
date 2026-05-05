@@ -16,6 +16,7 @@ interface LLMTabViewProps {
 const LLM_PROVIDERS: { value: string; label: string }[] = [
   { value: "Openai", label: "OpenAI" },
   { value: "Groq", label: "Groq" },
+  { value: "Cerebras", label: "Cerebras (fastest)" },
   { value: "Gemini", label: "Google Gemini" }
 ];
 
@@ -28,6 +29,15 @@ const MODELS_BY_PROVIDER: Record<string, string[]> = {
     "openai/gpt-oss-20b",
     "mixtral-8x7b-32768",
     "gemma2-9b-it"
+  ],
+  cerebras: [
+    // Free-tier IDs as of May 2026 — see Limits page in Cerebras console.
+    // llama3.1-8b is being deprecated 2026-05-27; verify the current list
+    // at GET https://api.cerebras.ai/v1/models when adding new entries.
+    "llama3.1-8b",
+    "qwen-3-235b-a22b-instruct-2507",
+    "gpt-oss-120b",
+    "zai-glm-4.7"
   ],
   gemini: [
     // Only REAL Gemini models verified to exist in Google's catalogue.
@@ -45,6 +55,7 @@ const MODELS_BY_PROVIDER: Record<string, string[]> = {
 function providerKey(llmProvider: string): AiProvider {
   const lower = llmProvider.toLowerCase();
   if (lower === "groq") return "groq";
+  if (lower === "cerebras") return "cerebras";
   if (lower === "gemini") return "gemini";
   return "openai";
 }
@@ -114,7 +125,7 @@ export default function LLMTabView({ agent, onAgentChange }: LLMTabViewProps) {
           </Select>
           {credentials.length === 0 && (
             <small style={{ color: "#94a3b8" }}>
-              No {provider === "groq" ? "Groq" : "OpenAI"} credentials added yet. Add them in Settings → AI Services.
+              No {provider === "groq" ? "Groq" : provider === "cerebras" ? "Cerebras" : provider === "gemini" ? "Gemini" : "OpenAI"} credentials added yet. Add them in Settings → AI Services.
             </small>
           )}
         </label>

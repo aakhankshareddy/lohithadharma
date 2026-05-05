@@ -5,19 +5,36 @@ import { SectionCard } from "@/components/agent-builder/SectionCard";
 import { useVoices } from "@/hooks/useVoices";
 import { useAiCredentials, type AiProvider } from "@/hooks/useAiCredentials";
 import type { AgentRecord } from "@/types";
+import { useState, useEffect } from "react";
 
 interface AudioTabViewProps {
   agent: AgentRecord;
   onAgentChange: (changes: Partial<AgentRecord>) => void;
 }
 
-const languages = ["English", "Hindi"];
+const languages = ["English", "Hindi", "Telugu", "Tamil", "Kannada", "Malayalam", "Bengali", "Marathi"];
 
-const sttProviders = ["cartesia", "deepgram"];
-const sttProviderLabels: Record<string, string> = { cartesia: "Cartesia", deepgram: "Deepgram" };
+const languageCodeMap: Record<string, string> = {
+  english: "en",
+  hindi: "hi",
+  telugu: "te",
+  tamil: "ta",
+  kannada: "kn",
+  malayalam: "ml",
+  bengali: "bn",
+  marathi: "mr"
+};
+
+const sttProviders = ["cartesia", "deepgram", "sarvam"];
+const sttProviderLabels: Record<string, string> = {
+  cartesia: "Cartesia",
+  deepgram: "Deepgram",
+  sarvam: "Sarvam"
+};
 const baseSttModels: Record<string, string[]> = {
   cartesia: ["ink-whisper"],
-  deepgram: ["nova-3", "nova-2"]
+  deepgram: ["nova-3", "nova-2"],
+  sarvam: ["saaras:v3", "saarika:v2.5"]
 };
 
 const ttsProviders = ["cartesia", "elevenlabs", "sarvam"];
@@ -34,15 +51,15 @@ const baseTtsModels: Record<string, string[]> = {
  *  models the user has configured, even if they're not in the hardcoded list. */
 function mergeModelsFromCredentials(
   baseModels: string[],
-  credentials: Array<{ ttsModel?: string; sttModel?: string }>,
+  credentials: Array<{ ttsModel?: string; sttModel?: string; defaultModel?: string }>,
   field: "ttsModel" | "sttModel"
 ): string[] {
   const set = new Set(baseModels);
   for (const cred of credentials) {
     const model = cred[field];
-    if (model && model.trim()) {
-      set.add(model.trim());
-    }
+    if (model && model.trim()) set.add(model.trim());
+    // Deepgram/OpenAI/Groq store their model in defaultModel, not sttModel
+    if (field === "sttModel" && cred.defaultModel?.trim()) set.add(cred.defaultModel.trim());
   }
   return Array.from(set);
 }
@@ -76,14 +93,27 @@ export default function AudioTabView({ agent, onAgentChange }: AudioTabViewProps
 
   const isCartesiaTts = normalizedTts === "cartesia";
 
+  const knownVoiceIds = voices.map((v) => v.voiceId);
+  // Custom mode: either __custom placeholder is selected, or the saved ID isn't in the known list
+  const [isCustomVoice, setIsCustomVoice] = useState(false);
+  useEffect(() => {
+    if (
+      agent.ttsVoiceName &&
+      agent.ttsVoiceName !== "__custom" &&
+      voices.length > 0 &&
+      !knownVoiceIds.includes(agent.ttsVoiceName)
+    ) {
+      setIsCustomVoice(true);
+    }
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [voices.length]);
+
   function handleSttProviderChange(provider: string) {
     onAgentChange({ sttProvider: provider, sttModel: defaultSttModel(provider) });
   }
 
   function handleTtsProviderChange(provider: string) {
-    // Clear voice when switching providers — voice IDs are provider-specific
-    // (Cartesia UUIDs don't work on Sarvam, ElevenLabs IDs don't work on Cartesia).
-    // Falls back to the credential's defaultVoiceId / env fallback at call time.
+    setIsCustomVoice(false);
     onAgentChange({
       ttsProvider: provider,
       ttsModel: defaultTtsModel(provider),
@@ -179,8 +209,8 @@ export default function AudioTabView({ agent, onAgentChange }: AudioTabViewProps
           <label className="field">
             <span>Voice</span>
             {(() => {
-              // Map agent.language ("English"/"Hindi") → BCP-47 short code ("en"/"hi")
-              const agentLangCode = agent.language?.toLowerCase() === "hindi" ? "hi" : "en";
+              // Map agent.language → BCP-47 short code
+              const agentLangCode = languageCodeMap[agent.language?.toLowerCase() ?? ""] ?? "en";
 
               // Extract Sarvam model (bulbul:v2 / bulbul:v3) from voice description.
               // Only applied when the current TTS provider is sarvam.
@@ -207,8 +237,15 @@ export default function AudioTabView({ agent, onAgentChange }: AudioTabViewProps
 
               return visibleVoices.length > 0 ? (
                 <Select
-                  value={agent.ttsVoiceName}
-                  onChange={(event) => onAgentChange({ ttsVoiceName: event.target.value })}
+                  value={isCustomVoice ? "__custom" : agent.ttsVoiceName}
+                  onChange={(event) => {
+                    if (event.target.value === "__custom") {
+                      setIsCustomVoice(true);
+                    } else {
+                      setIsCustomVoice(false);
+                      onAgentChange({ ttsVoiceName: event.target.value });
+                    }
+                  }}
                 >
                   <option value="">Select a voice...</option>
                   {visibleVoices.map((v) => (
@@ -233,10 +270,10 @@ export default function AudioTabView({ agent, onAgentChange }: AudioTabViewProps
                 onChange={(event) => onAgentChange({ ttsVoiceName: event.target.value })}
               />
             )}
-            {agent.ttsVoiceName === "__custom" && (
+            {isCustomVoice && (
               <Input
                 style={{ marginTop: 6 }}
-                value=""
+                value={agent.ttsVoiceName === "__custom" ? "" : agent.ttsVoiceName}
                 placeholder="Paste voice UUID here"
                 onChange={(event) => onAgentChange({ ttsVoiceName: event.target.value })}
               />

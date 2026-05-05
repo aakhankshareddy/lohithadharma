@@ -6,7 +6,7 @@ import { seedEnvCredentialsForOrganization } from "../services/credentials/EnvCr
 
 export const aiCredentialRoutes = Router();
 
-const VALID_PROVIDERS = new Set(["openai", "groq", "cartesia", "elevenlabs", "deepgram", "gemini", "sarvam"]);
+const VALID_PROVIDERS = new Set(["openai", "groq", "cerebras", "cartesia", "elevenlabs", "deepgram", "gemini", "sarvam"]);
 
 // Config blob shape stored in credentialsEncrypted per provider
 export interface CredentialConfig {
