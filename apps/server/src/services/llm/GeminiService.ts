@@ -9,12 +9,27 @@ import type { ConversationMessage } from "./OpenAIService.js";
 const GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai/";
 
 export class GeminiService {
+  // See GroqService.clients — caching the SDK client per key keeps the HTTP
+  // connection pool warm across calls.
+  private clients = new Map<string, OpenAI>();
+
   private getClient(apiKey?: string): OpenAI {
     const key = apiKey || env.GEMINI_API_KEY;
     if (!key) {
       throw new Error("GEMINI_API_KEY is not configured.");
     }
-    return new OpenAI({ apiKey: key, baseURL: GEMINI_BASE_URL });
+    const cached = this.clients.get(key);
+    if (cached) return cached;
+    const client = new OpenAI({ apiKey: key, baseURL: GEMINI_BASE_URL, timeout: 15_000, maxRetries: 1 });
+    this.clients.set(key, client);
+    return client;
+  }
+
+  async warmup(apiKey?: string): Promise<void> {
+    const key = apiKey || env.GEMINI_API_KEY;
+    if (!key) return;
+    const client = this.getClient(key);
+    await client.models.list();
   }
 
   private buildMessages(
@@ -59,6 +74,14 @@ export class GeminiService {
       "- For non-technical responses, combine acknowledgment + reply into ONE sentence (e.g. \"Got it, please go ahead.\").",
       "- Never reply with a standalone acknowledgment like \"That makes sense.\" followed by another sentence. Merge into one.",
       "- Ask only ONE question at a time. No bullet points, no lists.",
+      "",
+      "ENDING THE CALL (call control):",
+      "- You are responsible for deciding when this call should end. The bridge will only hang up when you tell it to.",
+      "- End the call when ANY of these is true: (a) the candidate clearly asks to stop, hang up, or be called back later; (b) the candidate says they are busy / not available now; (c) you have asked all the technical questions and gathered the candidate's answers; (d) the candidate has skipped or refused to answer four questions in a row; (e) the candidate is non-responsive across multiple turns.",
+      "- To end the call, append the literal token <<END_CALL>> at the very end of your reply, AFTER your goodbye sentence. Example: \"Thanks for your time, have a great day. <<END_CALL>>\"",
+      "- The token is a control signal — it is automatically removed before the audio is spoken, the candidate will NEVER hear it. Do not say it aloud, do not describe it, just include the literal characters at the end.",
+      "- Only emit <<END_CALL>> when you really want the call to end. If you are unsure, do not emit it — keep the conversation going.",
+      "- When you emit <<END_CALL>>, your reply must be ONE warm, natural goodbye sentence — do not ask another question.",
       "",
       "LANGUAGE — ENGLISH ONLY:",
       "- This call is English-only. If the transcript is transliterated non-English (Hindi/Telugu/Tamil/Kannada/Malayalam/Bengali/etc.) or words that don't form a valid English sentence, reply: \"Sorry, this call is in English only — could you please answer in English?\"",
@@ -127,21 +150,6 @@ export class GeminiService {
     const client = this.getClient(apiKey);
     const messages = this.buildMessages(systemPrompt, history);
 
-    // Diagnostic: log exactly what we're about to send to Google. This lets
-    // us see the model string, api-key prefix, and message shape when
-    // Google rejects the call with an opaque 400.
-    const effectiveKey = apiKey || env.GEMINI_API_KEY || "";
-    const messageSummary = messages.map((m) => ({
-      role: m.role,
-      chars: typeof m.content === "string" ? m.content.length : -1
-    }));
-    console.log(
-      `[Gemini] streamNextTurn → model="${model}" ` +
-      `temp=${temperature} maxTokens=${maxTokens} ` +
-      `keyPrefix=${effectiveKey.slice(0, 10)}... keyLen=${effectiveKey.length} ` +
-      `messages=${JSON.stringify(messageSummary)}`
-    );
-
     let stream;
     try {
       stream = await client.chat.completions.create(
@@ -150,19 +158,30 @@ export class GeminiService {
           messages,
           temperature,
           max_tokens: maxTokens,
-          stream: true
+          stream: true,
+          // Gemini emits a final chunk with usage stats. Used to verify implicit
+          // prompt caching is hitting (cached_tokens > 0 means cache hit).
+          stream_options: { include_usage: true }
         },
         signal ? { signal } : undefined
       );
     } catch (err) {
-      // Surface everything the OpenAI SDK wrapped up so we can see Google's
-      // actual complaint (model not found / bad params / key invalid / etc.)
       const anyErr = err as {
         status?: number;
+        name?: string;
         message?: string;
         error?: unknown;
         response?: { data?: unknown; status?: number };
       };
+      const msg = (anyErr.message ?? "").toLowerCase();
+      const isAbort =
+        signal?.aborted === true ||
+        anyErr.name === "AbortError" ||
+        msg.includes("abort");
+      if (isAbort) {
+        // Caller-side abort (watchdog or barge-in). Not a Gemini failure.
+        throw err;
+      }
       console.error(
         `[Gemini] Request FAILED — status=${anyErr.status ?? "?"} ` +
         `message="${anyErr.message ?? ""}" ` +
@@ -176,6 +195,15 @@ export class GeminiService {
     const sentenceEnders = /([.!?])\s/;
 
     for await (const chunk of stream) {
+      const usage = (chunk as { usage?: { prompt_tokens?: number; completion_tokens?: number; prompt_tokens_details?: { cached_tokens?: number } } }).usage;
+      if (usage) {
+        const cached = usage.prompt_tokens_details?.cached_tokens ?? 0;
+        const prompt = usage.prompt_tokens ?? 0;
+        const completion = usage.completion_tokens ?? 0;
+        const hitPct = prompt > 0 ? Math.round((cached / prompt) * 100) : 0;
+        console.log(`[Gemini] tokens prompt=${prompt} cached=${cached} (${hitPct}%) completion=${completion}`);
+      }
+
       const token = chunk.choices[0]?.delta?.content ?? "";
       if (!token) continue;
 

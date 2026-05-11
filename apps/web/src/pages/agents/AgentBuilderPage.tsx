@@ -283,9 +283,6 @@ export default function AgentBuilderPage({ tab }: AgentBuilderPageProps) {
   if (isDraftRoute) {
     return (
       <div className="agent-workspace">
-        <div className="agent-workspace__header">
-          <PageHeader title="Agent Setup" subtitle="Fine tune your agents" />
-        </div>
         <div className="agent-workspace__body">
           <AgentListPanel isImporting={createAgent.isPending} onImport={handleImport} />
           <Card className="agent-workspace__placeholder">Creating a new draft agent...</Card>
@@ -298,9 +295,6 @@ export default function AgentBuilderPage({ tab }: AgentBuilderPageProps) {
   if (!isDraftRoute && isLoading && !draftEntry) {
     return (
       <div className="agent-workspace">
-        <div className="agent-workspace__header">
-          <PageHeader title="Agent Setup" subtitle="Fine tune your agents" />
-        </div>
         <div className="agent-workspace__body">
           <AgentListPanel isImporting={createAgent.isPending} onImport={handleImport} />
           <Card className="agent-workspace__placeholder">Loading agent...</Card>
@@ -313,9 +307,6 @@ export default function AgentBuilderPage({ tab }: AgentBuilderPageProps) {
   if (!agent) {
     return (
       <div className="agent-workspace">
-        <div className="agent-workspace__header">
-          <PageHeader title="Agent Setup" subtitle="Fine tune your agents" />
-        </div>
         <div className="agent-workspace__body">
           <AgentListPanel isImporting={createAgent.isPending} onImport={handleImport} />
           <EmptyState

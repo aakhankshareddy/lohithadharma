@@ -9,7 +9,7 @@ import { GroqService } from "../services/llm/GroqService.js";
 import { CerebrasService } from "../services/llm/CerebrasService.js";
 import { GeminiService } from "../services/llm/GeminiService.js";
 import { ElevenLabsService } from "../services/tts/ElevenLabsService.js";
-import { CartesiaTtsService } from "../services/tts/CartesiaTtsService.js";
+import { CartesiaTtsService, CartesiaTtsSession } from "../services/tts/CartesiaTtsService.js";
 import { SarvamTtsService } from "../services/tts/SarvamTtsService.js";
 import { GeminiLiveService } from "../services/gemini/GeminiLiveService.js";
 import { AnalyticsService } from "../services/analytics/AnalyticsService.js";
@@ -23,30 +23,18 @@ import {
   type ResolvedCredential
 } from "../services/credentials/CredentialResolver.js";
 
-// ----------------------------------------------------------------------------
-// Real-time voice screening pipeline (Plivo ↔ Sarvam STT ↔ Groq LLM ↔ Cartesia TTS).
-//
-// Design rules (these are load-bearing — please read before editing):
-//   • No welcome audio cache. The welcome message is streamed live from
-//     Cartesia after the Plivo media WebSocket connects.
-//   • No deterministic / canned reply dispatcher. Every candidate utterance
-//     goes through the LLM. Internal call-control (closing-phrase detection
-//     to end the call) is the only exception.
-//   • TTS is streamed chunk-by-chunk to Plivo as Cartesia produces it. We
-//     never wait for full synthesis before forwarding audio to the candidate.
-//   • Barge-in: any substantive STT fragment while the agent is speaking
-//     aborts both the in-flight LLM stream and the in-flight Cartesia TTS,
-//     emits a Plivo `clearAudio` event to drop buffered audio, and merges
-//     the new utterance with anything pending for the next LLM turn.
-//   • Endpointing: Sarvam VAD already waits ~500 ms before it fires the
-//     transcript. We add a ~400–700 ms grace (extended only for clearly
-//     incomplete thoughts), so total silence-before-LLM is ~1 s typical.
-// ----------------------------------------------------------------------------
+// Real-time voice screening pipeline.
+// Load-bearing invariants:
+//   - Every candidate utterance goes through the LLM (no canned replies except call-control).
+//   - TTS is streamed chunk-by-chunk to Plivo; barge-in aborts LLM + TTS + clears Plivo audio.
+//   - Sarvam VAD waits ~500ms; bridge adds 100-450ms grace before firing the LLM turn.
 
 const BRIDGE_VERBOSE = process.env.MEDIABRIDGE_VERBOSE !== "0";
 const log: (...args: unknown[]) => void = BRIDGE_VERBOSE
   ? console.log.bind(console)
   : () => {};
+
+const convo = (...args: unknown[]) => console.log(...args);
 
 const sessionStore = new CallSessionStore();
 const deepgramService = new DeepgramService();
@@ -60,6 +48,25 @@ const elevenLabsService = new ElevenLabsService();
 const cartesiaTtsService = new CartesiaTtsService();
 const sarvamTtsService = new SarvamTtsService();
 const analyticsService = new AnalyticsService();
+
+const welcomeAudioCache = new Map<string, Buffer>();
+const WELCOME_CACHE_MAX_ENTRIES = 128;
+
+function welcomeCacheKey(
+  text: string,
+  ttsProvider: string,
+  ttsModel: string,
+  voiceId: string,
+  speedRate: number
+): string {
+  return [
+    ttsProvider,
+    ttsModel,
+    voiceId,
+    Math.round(speedRate * 100) / 100,
+    text.trim()
+  ].join("|");
+}
 
 interface PlivoMediaMessage {
   event: string;
@@ -153,6 +160,62 @@ async function resolveCredentialsForAgent(agent: AgentConfig): Promise<ResolvedC
   return { llm, llmProvider, stt, tts, gemini };
 }
 
+// Synthesize the welcome audio while the candidate's phone is ringing so the
+// media-WS open path is a cache hit (saves ~3-4s of Cartesia TLS+synthesis).
+export async function prewarmWelcomeAudio(agentId: string): Promise<void> {
+  const t0 = Date.now();
+  try {
+    const agentRow = await prisma.agent.findUnique({ where: { id: agentId } });
+    if (!agentRow) return;
+    const agent = agentRow as unknown as AgentConfig;
+
+    const text = (agent.welcomeMessage ?? "").trim();
+    if (!text) return;
+    if (agent.ttsProvider !== "cartesia") return;
+
+    const creds = await resolveCredentialsForAgent(agent);
+    const voiceId = agent.ttsVoiceId ?? creds.tts.defaultVoiceId ?? "";
+    if (!voiceId || !creds.tts.apiKey) return;
+
+    const cacheKey = welcomeCacheKey(
+      text,
+      agent.ttsProvider,
+      agent.ttsModel,
+      voiceId,
+      agent.ttsSpeedRate ?? 1
+    );
+    if (welcomeAudioCache.has(cacheKey)) {
+      console.log(`[prewarm] Welcome already cached for "${agent.name}" — skipping`);
+      return;
+    }
+
+    console.log(`[prewarm] Rendering welcome for "${agent.name}" while phone is ringing…`);
+    const audio = await cartesiaTtsService.synthesize(text, {
+      apiKey: creds.tts.apiKey,
+      modelId: agent.ttsModel,
+      voiceId,
+      speedRate: agent.ttsSpeedRate ?? 1
+    });
+
+    if (!audio || audio.length < 4_000) {
+      console.warn(`[prewarm] Welcome render returned ${audio?.length ?? 0}B — not caching (likely error)`);
+      return;
+    }
+
+    if (welcomeAudioCache.size >= WELCOME_CACHE_MAX_ENTRIES) {
+      const oldest = welcomeAudioCache.keys().next().value;
+      if (oldest) welcomeAudioCache.delete(oldest);
+    }
+    welcomeAudioCache.set(cacheKey, audio);
+    console.log(
+      `[prewarm] Welcome cached (${audio.length}B) for "${agent.name}" in ${Date.now() - t0}ms — ` +
+      `next call will play instantly (${welcomeAudioCache.size}/${WELCOME_CACHE_MAX_ENTRIES} entries)`
+    );
+  } catch (err) {
+    console.warn(`[prewarm] Welcome pre-render failed (will fall back to live stream): ${(err as Error).message}`);
+  }
+}
+
 export function createMediaBridgeServer(server: Server) {
   const wss = new WebSocketServer({ noServer: true });
 
@@ -202,24 +265,36 @@ async function handleCallSession(ws: WebSocket, callId: string): Promise<void> {
     `creds: llm=${creds.llm.source} stt=${creds.stt.source} tts=${creds.tts.source}`
   );
 
+  if (agent.ttsSpeedRate < 0.6 || agent.ttsSpeedRate > 1.4) {
+    console.warn(
+      `[MediaBridge] CONFIG NOTE: ttsSpeedRate=${agent.ttsSpeedRate}. ` +
+      `(1.0=normal, 0.7=medium-slow, 0.5=very slow, 1.3=fast). ` +
+      `Cartesia internally clamps the equivalent slider to [-1, +1].`
+    );
+  }
+  if (creds.llmProvider === "groq" && /70b/i.test(agent.llmModel)) {
+    console.warn(
+      `[MediaBridge] CONFIG NOTE: Using Groq ${agent.llmModel} — high quality but ~3x slower first-token than ` +
+      `llama-3.1-8b-instant. Switch in the agent's LLM config if response latency is the priority.`
+    );
+  }
+
   if (agent.conversationEngine === "gemini-live") {
     handleGeminiSession(ws, callId, agent, creds);
     return;
   }
 
-  // -------------- Session state --------------
-  type Phase =
-    | "connecting"
-    | "speaking"     // agent is currently producing TTS audio
-    | "listening"    // waiting for / accumulating candidate speech
-    | "thinking"     // LLM in flight (and TTS will follow)
-    | "interrupted"  // just barged in, transitioning to listening
-    | "ending";
+  type Phase = "connecting" | "speaking" | "listening" | "thinking" | "interrupted" | "ending";
 
   type ActiveResponse = {
     aborted: boolean;
-    llmAbort: AbortController;   // cancels Groq stream
-    ttsAbort: AbortController;   // cancels Cartesia stream
+    llmAbort: AbortController;
+    ttsAbort: AbortController;
+    // 0 = candidate has heard zero bytes of agent audio yet. Any "barge-in"
+    // detected before this is non-zero is phantom (VAD jitter / handsfree echo)
+    // and must not abort the in-flight TTS.
+    firstAudioSentAt: number;
+    endAfterReply: boolean;
   };
 
   const conversationHistory: ConversationMessage[] = [];
@@ -229,68 +304,39 @@ async function handleCallSession(ws: WebSocket, callId: string): Promise<void> {
   let utteranceTimer: ReturnType<typeof setTimeout> | null = null;
   let silenceTimer: ReturnType<typeof setTimeout> | null = null;
   let callTimeoutTimer: ReturnType<typeof setTimeout> | null = null;
+  let checkInTimer: ReturnType<typeof setTimeout> | null = null;
   let sttWs: WebSocket | null = null;
   let isClosed = false;
   let isTerminating = false;
   let streamSid = "";
   let welcomeSent = false;
+  let welcomeStreaming = false;
+  let welcomeFinishedAt = 0;
+  let checkInFired = false;
   let activeResponse: ActiveResponse | null = null;
-  let speechStartedAt = 0;        // ms timestamp when current TTS playback began
-  let lastSpeechEndedAt = 0;      // ms timestamp when last TTS playback finished
+  let speechStartedAt = 0;
+  let lastSpeechEndedAt = 0;
   let lastTranscriptNormalized = "";
   let lastTranscriptAt = 0;
   let interruptionCount = 0;
-
-  // Phase machine for interview pacing (used as LLM hints, not canned replies).
-  type InterviewPhase = "availability" | "introduction" | "readiness" | "technical";
-  let interviewPhase: InterviewPhase = agent.welcomeMessage.trim() ? "availability" : "technical";
-  const configuredQuestions = extractTechnicalQuestions(agent.systemPrompt);
-  let technicalQuestionIndex = 0;
-  let lastAskedTechnicalQuestion = "";
+  let plivoMediaEventsReceived = 0;
+  let sttBytesForwarded = 0;
+  let firstMediaAt = 0;
+  let lastMediaAt = 0;
+  const POST_WELCOME_CHECKIN_MS = 6000;
 
   const recentAgentSpeech: Array<{ normalized: string; at: number }> = [];
 
-  // -------------- Constants --------------
   const PLAYBACK_TAIL_MS = 120;
-  const POST_SPEECH_ECHO_GUARD_MS = 600;
+  // Welcome on speakerphone can echo back through the candidate's mic for over
+  // a second; shorter guards let phantom transcripts through.
+  const POST_SPEECH_ECHO_GUARD_MS = 1500;
   const DUPLICATE_STT_WINDOW_MS = 800;
-  const ECHO_GUARD_WINDOW_MS = 1200;
+  const ECHO_GUARD_WINDOW_MS = 1500;
   const INTERRUPT_LOCKOUT_MS = 180;
   const FAST_RESPONSE_TARGET_MS = 1800;
+  const END_CALL_SENTINEL = "<<END_CALL>>";
 
-  // -------------- Lexicons (timing/echo hints only — no canned replies) --------------
-  const FILLER_WORDS = new Set([
-    "hmm","hm","uh","uhh","um","umm","er","mm","mhm","ah","oh","so"
-  ]);
-  const HOLD_PHRASES = new Set([
-    "hold on","one moment","one second","give me a minute","give me a moment",
-    "give me a sec","just a moment","just a second","just a sec","wait",
-    "wait a moment","let me think","let me check","one minute"
-  ]);
-  // We detect these only as a SAFETY hangup signal — when the LLM (correctly)
-  // produces a goodbye sentence, we wrap up the call. Nothing here is canned.
-  const CLOSING_PHRASES = [
-    "have a good day","have a great day","have a nice day",
-    "goodbye","good bye","bye bye","take care",
-    "we'll call back","call you back","call back later",
-    "end the call","end of the call","ending the call",
-    "screening is complete","this concludes","that concludes",
-    "that's all the questions","thats all the questions",
-    "all the questions are done","that's all for","thats all for",
-    "thank you for your time","thanks for your time",
-    "we can continue at another time","continue at another time",
-    "we will get back to you","we'll get back to you",
-    "get back to you soon"
-  ];
-  const INCOMPLETE_TRAILING_WORDS = new Set([
-    "a","an","the","and","or","but","so",
-    "to","for","of","in","on","at","with","from","by",
-    "is","are","was","were","be","been","being",
-    "this","that","these","those","it","its","their","there",
-    "using","use","used","build","create","make"
-  ]);
-
-  // -------------- Pure helpers --------------
   function sarvamLangCode(lang: string): string {
     switch ((lang ?? "").toLowerCase()) {
       case "hindi":    return "hi-IN";
@@ -307,29 +353,6 @@ async function handleCallSession(ws: WebSocket, callId: string): Promise<void> {
     }
   }
 
-  function extractTechnicalQuestions(prompt: string): string[] {
-    const questions: string[] = [];
-    let inQuestionsSection = false;
-    for (const rawLine of (prompt ?? "").split(/\r?\n/)) {
-      const line = rawLine.trim();
-      if (!line) continue;
-      if (/^questions\b/i.test(line)) {
-        inQuestionsSection = true;
-        continue;
-      }
-      if (!inQuestionsSection) continue;
-      const match = line.match(/^\d+\.\s+(.+?)\s*$/);
-      if (match) {
-        questions.push(match[1]!);
-        continue;
-      }
-      if (questions.length > 0 && /^[A-Z][A-Z\s]+:?$/.test(line)) {
-        break;
-      }
-    }
-    return questions;
-  }
-
   function normalize(text: string): string {
     return text
       .trim()
@@ -342,37 +365,6 @@ async function handleCallSession(ws: WebSocket, callId: string): Promise<void> {
   function countWords(text: string): number {
     const n = normalize(text);
     return n ? n.split(/\s+/).filter(Boolean).length : 0;
-  }
-
-  function isFillerOnly(text: string): boolean {
-    const n = normalize(text);
-    if (!n) return true;
-    const words = n.split(/\s+/).filter(Boolean);
-    if (words.length === 0) return true;
-    if (words.length > 2) return false;
-    return words.every((w) => FILLER_WORDS.has(w));
-  }
-
-  function isHoldPhrase(text: string): boolean {
-    const n = normalize(text).replace(/[.,!?]+/g, "").trim();
-    if (n.includes("call me")) return false;
-    return HOLD_PHRASES.has(n) || Array.from(HOLD_PHRASES).some((p) => n.includes(p));
-  }
-
-  function isClosingPhrase(text: string): boolean {
-    const lower = text.toLowerCase();
-    return CLOSING_PHRASES.some((p) => lower.includes(p));
-  }
-
-  function looksLikeIncompleteThought(text: string): boolean {
-    const trimmed = text.trim();
-    if (!trimmed) return false;
-    if (/[,:;/-]\s*$/.test(trimmed)) return true;
-    const n = normalize(trimmed);
-    if (!n) return false;
-    const words = n.split(/\s+/).filter(Boolean);
-    if (words.length < 3) return false;
-    return INCOMPLETE_TRAILING_WORDS.has(words[words.length - 1] ?? "");
   }
 
   function rememberAgentSpeech(text: string): void {
@@ -404,102 +396,34 @@ async function handleCallSession(ws: WebSocket, callId: string): Promise<void> {
     return text.replace(/\s+/g, " ").trim();
   }
 
-  function syncConfiguredQuestionState(text: string): void {
-    if (configuredQuestions.length === 0) return;
-    const n = normalize(text);
-    if (!n) return;
-    configuredQuestions.forEach((question, index) => {
-      const qn = normalize(question);
-      if (!qn) return;
-      if (n.includes(qn)) {
-        lastAskedTechnicalQuestion = question;
-        technicalQuestionIndex = Math.max(technicalQuestionIndex, index + 1);
-      }
-    });
+  // Mechanical STT noise: a single word repeated >=5x consecutively is a known
+  // STT decoder loop (Sarvam saaras has been observed emitting "amount amount
+  // amount…" 100+ times on background noise). Pure noise filter, not content.
+  function isStuckRepetitionLoop(text: string): boolean {
+    const words = text.toLowerCase().trim().split(/\s+/).filter(Boolean);
+    if (words.length < 6) return false;
+    let runWord = "";
+    let runLen = 0;
+    let maxRun = 0;
+    for (const w of words) {
+      if (w === runWord) { runLen++; } else { runWord = w; runLen = 1; }
+      if (runLen > maxRun) maxRun = runLen;
+    }
+    return maxRun >= 5;
   }
 
-  function updatePhaseFromAssistantText(text: string): void {
-    if (interviewPhase === "technical") return;
-    if (technicalQuestionIndex > 0) {
-      log(`[MediaBridge] Phase ${interviewPhase} → technical (LLM asked Q${technicalQuestionIndex})`);
-      interviewPhase = "technical";
-      return;
+  // Mechanical: a single STT fragment longer than this is overwhelmingly a
+  // hallucination (real candidate utterances arrive as sub-30-word chunks).
+  const RAW_TRANSCRIPT_MAX_WORDS = 60;
+
+  function stripEndCallSentinel(text: string): { spoken: string; endRequested: boolean } {
+    if (!text.includes(END_CALL_SENTINEL)) {
+      return { spoken: text, endRequested: false };
     }
-    const lower = text.toLowerCase();
-    const asksReadiness =
-      /\bshall we (begin|start)\b/.test(lower) ||
-      /\b(ready to (begin|start)|let's (begin|start)|are you ready)\b/.test(lower) ||
-      /\bbegin the (technical )?(screening|interview|questions)\b/.test(lower);
-    if (asksReadiness && interviewPhase !== "readiness") {
-      log(`[MediaBridge] Phase ${interviewPhase} → readiness`);
-      interviewPhase = "readiness";
-      return;
-    }
-    const asksIntro =
-      /\bintroduce yourself\b/.test(lower) ||
-      /\btell me about yourself\b/.test(lower) ||
-      /\b(brief|short) introduction\b/.test(lower);
-    if (asksIntro && interviewPhase === "availability") {
-      log(`[MediaBridge] Phase availability → introduction`);
-      interviewPhase = "introduction";
-    }
+    const cleaned = text.split(END_CALL_SENTINEL).join(" ").replace(/\s+/g, " ").trim();
+    return { spoken: cleaned, endRequested: true };
   }
 
-  /**
-   * Phase-aware LLM HINT (NOT a canned reply). The LLM still generates the
-   * actual sentence; this just nudges it about what to do next so we don't
-   * lose conversation pacing across turns.
-   */
-  function getInterviewPhaseHint(): string | null {
-    if (interviewPhase === "technical") return null;
-    if (interviewPhase === "availability") {
-      return (
-        "The candidate has just responded to the welcome. In one warm, natural sentence, " +
-        "ask them to briefly introduce themselves. Do not repeat the welcome message."
-      );
-    }
-    if (interviewPhase === "introduction") {
-      return (
-        "If the candidate has finished introducing themselves, briefly acknowledge and ask " +
-        "(in your own words): \"Shall we begin the technical screening?\" — keep it to one " +
-        "short sentence. If their introduction is clearly incomplete, gently encourage them " +
-        "to continue (one short sentence) — do NOT thank them or move on yet."
-      );
-    }
-    if (interviewPhase === "readiness") {
-      if (configuredQuestions.length > 0) {
-        const firstQuestion = configuredQuestions[0];
-        return (
-          `If the candidate signaled readiness, give a very brief acknowledgment and then ` +
-          `ask the first technical question verbatim, with no extra preamble: ` +
-          `"${firstQuestion}". If they were not ready, briefly acknowledge and end the call kindly.`
-        );
-      }
-      return (
-        "Move forward naturally: brief acknowledgment, then ask the first technical question " +
-        "from the prompt."
-      );
-    }
-    return null;
-  }
-
-  function buildTurnInstruction(hint: string): string {
-    const lines = [
-      "[TURN INSTRUCTION — overrides any scripted lines in the main prompt for this turn]",
-      "",
-      "Conversation state:",
-      `- phase: ${interviewPhase}`,
-      `- technical questions asked: ${technicalQuestionIndex}/${configuredQuestions.length || "?"}`
-    ];
-    if (lastAskedTechnicalQuestion) {
-      lines.push(`- last asked question: "${lastAskedTechnicalQuestion}"`);
-    }
-    lines.push("", "Do this now:", hint, "");
-    lines.push("Keep your reply to one short, natural sentence.");
-    return lines.join("\n");
-  }
-
-  // -------------- Silence + call timeout --------------
   function resetSilenceTimer(): void {
     if (!agent.hangupOnSilence) return;
     if (silenceTimer) clearTimeout(silenceTimer);
@@ -508,16 +432,6 @@ async function handleCallSession(ws: WebSocket, callId: string): Promise<void> {
     }, agent.hangupOnSilenceSeconds * 1000);
   }
 
-  function resetSilenceTimerExtended(): void {
-    if (!agent.hangupOnSilence) return;
-    if (silenceTimer) clearTimeout(silenceTimer);
-    silenceTimer = setTimeout(() => {
-      if (!isClosed) void endCall("silence-timeout");
-    }, 120_000);
-    log(`[MediaBridge] Silence timer extended to 120s (hold phrase)`);
-  }
-
-  // -------------- Plivo audio out --------------
   function sendAudioChunkToPlivo(chunk: Buffer): void {
     if (isClosed || ws.readyState !== WebSocket.OPEN) return;
     ws.send(JSON.stringify({
@@ -535,20 +449,11 @@ async function handleCallSession(ws: WebSocket, callId: string): Promise<void> {
     ws.send(JSON.stringify({ event: "clearAudio", streamId: streamSid }));
   }
 
-  // -------------- Live streaming TTS --------------
-  /**
-   * Stream TTS for a single sentence to Plivo, chunk-by-chunk. Returns once
-   * the audio has been fully forwarded AND the estimated playback duration
-   * has elapsed (so the next sentence doesn't run on top of this one), OR
-   * earlier if the abortSignal fires.
-   *
-   * Cartesia: real chunked streaming (~20–30 ms chunks, first chunk ~100 ms).
-   * Sarvam / ElevenLabs: REST returns the full buffer; we forward it as a
-   * single playAudio event (these providers don't support streaming today).
-   */
   async function streamSentenceToPlivo(
     text: string,
-    abortSignal: AbortSignal
+    abortSignal: AbortSignal,
+    onFirstChunk?: () => void,
+    collectChunks?: Buffer[]
   ): Promise<{ status: "completed" | "interrupted"; bytesSent: number; firstChunkAt: number }> {
     let firstChunkAt = 0;
     let totalBytes = 0;
@@ -566,33 +471,45 @@ async function handleCallSession(ws: WebSocket, callId: string): Promise<void> {
       return { status: "completed", bytesSent: 0, firstChunkAt: 0 };
     }
 
+    const ttsStartAt = Date.now();
     const onChunk = (chunk: Buffer) => {
       if (abortSignal.aborted || isClosed) return;
       if (firstChunkAt === 0) {
         firstChunkAt = Date.now();
         log(`[MediaBridge] First TTS chunk → Plivo (+${chunk.length}B)`);
+        convo(`[TTS] First chunk from ${agent.ttsProvider} in ${firstChunkAt - ttsStartAt}ms (+${chunk.length}B)`);
+        if (onFirstChunk) {
+          try { onFirstChunk(); } catch { /* ignore */ }
+        }
       }
       totalBytes += chunk.length;
+      if (collectChunks) collectChunks.push(chunk);
       sendAudioChunkToPlivo(chunk);
     };
 
     try {
       if (agent.ttsProvider === "cartesia") {
         log(`[MediaBridge] TTS stream start (cartesia): "${text.slice(0, 60)}${text.length > 60 ? "…" : ""}"`);
-        await cartesiaTtsService.synthesizeStreaming(
-          text,
-          {
-            apiKey: creds.tts.apiKey,
-            modelId: agent.ttsModel,
-            voiceId,
-            speedRate: agent.ttsSpeedRate
-          },
-          onChunk,
-          abortSignal
-        );
-        // Safety net: if streaming returned zero chunks for any reason
-        // (Cartesia protocol drift, immediate done message, etc.) fall
-        // back to REST so the candidate always hears audio.
+        if (cartesiaSession) {
+          await cartesiaSession.synthesize(
+            text,
+            { modelId: agent.ttsModel, voiceId, speedRate: agent.ttsSpeedRate },
+            onChunk,
+            abortSignal
+          );
+        } else {
+          await cartesiaTtsService.synthesizeStreaming(
+            text,
+            {
+              apiKey: creds.tts.apiKey,
+              modelId: agent.ttsModel,
+              voiceId,
+              speedRate: agent.ttsSpeedRate
+            },
+            onChunk,
+            abortSignal
+          );
+        }
         if (totalBytes === 0 && !abortSignal.aborted && !isClosed) {
           console.warn(
             `[MediaBridge] Cartesia streaming returned 0 bytes — falling back to REST for "${text.slice(0, 40)}…"`
@@ -604,9 +521,8 @@ async function handleCallSession(ws: WebSocket, callId: string): Promise<void> {
             speedRate: agent.ttsSpeedRate
           });
           if (audio && audio.length > 0 && !abortSignal.aborted) {
-            // Plivo accepts large playAudio payloads, but chunk to ~32KB
-            // (~4 s of mulaw 8 kHz) so a barge-in mid-playback can still
-            // drop most pending audio via clearAudio.
+            // 32KB ≈ 4s of mulaw 8kHz — small enough that barge-in mid-playback
+            // can still drop most pending audio via clearAudio.
             const CHUNK = 32_000;
             for (let i = 0; i < audio.length; i += CHUNK) {
               if (abortSignal.aborted) break;
@@ -644,7 +560,13 @@ async function handleCallSession(ws: WebSocket, callId: string): Promise<void> {
         log(`[MediaBridge] TTS aborted mid-stream (${totalBytes}B forwarded)`);
         return { status: "interrupted", bytesSent: totalBytes, firstChunkAt };
       }
+      if (e?.name === "CartesiaPrematureClose") {
+        console.error(`[MediaBridge] Cartesia WS closed prematurely after ${totalBytes}B — sentence cut short: "${text.slice(0, 80)}"`);
+        convo(`[TTS] PREMATURE CLOSE from cartesia after ${totalBytes}B — sentence cut short: "${text.slice(0, 80)}"`);
+        return { status: "completed", bytesSent: totalBytes, firstChunkAt };
+      }
       console.error("[MediaBridge] TTS stream error:", e?.message ?? String(err));
+      convo(`[TTS] ERROR from ${agent.ttsProvider} after ${totalBytes}B: ${e?.message ?? String(err)}`);
       return { status: "completed", bytesSent: totalBytes, firstChunkAt };
     }
 
@@ -652,8 +574,8 @@ async function handleCallSession(ws: WebSocket, callId: string): Promise<void> {
       return { status: "interrupted", bytesSent: totalBytes, firstChunkAt };
     }
 
-    // Wait out the remaining playback time so the next sentence in the chain
-    // doesn't overlap. mulaw 8 kHz mono = 8000 bytes/s = playback ms = bytes/8.
+    // mulaw 8kHz = 8000 bytes/s; wait out remaining playback before yielding
+    // so the next sentence doesn't overlap.
     if (totalBytes > 0 && firstChunkAt > 0) {
       const totalPlaybackMs = Math.ceil(totalBytes / 8) + PLAYBACK_TAIL_MS;
       const elapsed = Date.now() - firstChunkAt;
@@ -688,21 +610,28 @@ async function handleCallSession(ws: WebSocket, callId: string): Promise<void> {
 
     phase = "speaking";
     speechStartedAt = Date.now();
+    response.firstAudioSentAt = 0;
     rememberAgentSpeech(sentence);
 
-    const result = await streamSentenceToPlivo(sentence, response.ttsAbort.signal);
+    const result = await streamSentenceToPlivo(
+      sentence,
+      response.ttsAbort.signal,
+      () => { response.firstAudioSentAt = Date.now(); }
+    );
 
     lastSpeechEndedAt = Date.now();
+    const playbackMs = result.bytesSent > 0 ? Math.ceil(result.bytesSent / 8) : 0;
     if (result.status === "interrupted") {
       log(`[MediaBridge] Sentence interrupted → listening`);
+      convo(`[TTS] Sentence INTERRUPTED after ${result.bytesSent}B (~${playbackMs}ms): "${sentence.slice(0, 80)}"`);
     } else {
       log(`[MediaBridge] Sentence done (${result.bytesSent}B) → listening`);
+      convo(`[TTS] Sentence done ${result.bytesSent}B (~${playbackMs}ms playback): "${sentence.slice(0, 80)}"`);
     }
     if (!response.aborted) phase = "listening";
     return result.status;
   }
 
-  // -------------- Welcome (live, never cached) --------------
   async function streamWelcomeMessage(): Promise<void> {
     if (welcomeSent) return;
     welcomeSent = true;
@@ -717,24 +646,96 @@ async function handleCallSession(ws: WebSocket, callId: string): Promise<void> {
     }
 
     log(`[MediaBridge] Welcome: streaming live (no cache) — "${text.slice(0, 60)}${text.length > 60 ? "…" : ""}"`);
+    convo(
+      `\n┌─[AGENT WELCOME]──────────────────────────────────────────\n` +
+      `│ "${text}"\n` +
+      `│ tts=${agent.ttsProvider}/${agent.ttsModel} voice=${agent.ttsVoiceId ?? creds.tts.defaultVoiceId ?? "-"}\n` +
+      `└──────────────────────────────────────────────────────────`
+    );
 
     const ttsAbort = new AbortController();
     const llmAbort = new AbortController();
-    const response: ActiveResponse = { aborted: false, llmAbort, ttsAbort };
+    const response: ActiveResponse = {
+      aborted: false,
+      llmAbort,
+      ttsAbort,
+      firstAudioSentAt: 0,
+      endAfterReply: false
+    };
     activeResponse = response;
 
+    // Welcome is uninterruptible — Sarvam phantom VAD events and mistranscribed
+    // echo (e.g. "Okay", "Bye") would otherwise cut the agent off mid-welcome.
+    welcomeStreaming = true;
     phase = "speaking";
     speechStartedAt = Date.now();
     rememberAgentSpeech(text);
 
+    const cacheVoiceId = agent.ttsVoiceId ?? creds.tts.defaultVoiceId ?? "";
+    const cacheKey = welcomeCacheKey(
+      text,
+      agent.ttsProvider,
+      agent.ttsModel,
+      cacheVoiceId,
+      agent.ttsSpeedRate ?? 1
+    );
+    const cached = welcomeAudioCache.get(cacheKey);
+
     let result;
-    try {
-      result = await streamSentenceToPlivo(text, ttsAbort.signal);
-    } catch (err) {
-      console.error("[MediaBridge] Welcome streaming error:", (err as Error).message);
-      result = { status: "completed" as const, bytesSent: 0, firstChunkAt: 0 };
+    if (cached && cached.length > 4_000) {
+      const sendStart = Date.now();
+      log(`[MediaBridge] Welcome from cache (${cached.length}B) — instant dispatch (skipping Cartesia)`);
+      convo(`[AGENT WELCOME] CACHE HIT (${cached.length}B) — dispatching to Plivo immediately`);
+
+      response.firstAudioSentAt = Date.now();
+      const CHUNK = 32_000;
+      for (let off = 0; off < cached.length; off += CHUNK) {
+        if (isClosed || ttsAbort.signal.aborted) break;
+        sendAudioChunkToPlivo(cached.subarray(off, Math.min(off + CHUNK, cached.length)));
+      }
+      const dispatchMs = Date.now() - sendStart;
+      const playbackMs = Math.ceil(cached.length / 8) + PLAYBACK_TAIL_MS;
+      convo(`[TTS] Welcome dispatched in ${dispatchMs}ms; expected playback ${playbackMs}ms`);
+
+      await new Promise<void>((resolve) => {
+        const t = setTimeout(resolve, playbackMs);
+        ttsAbort.signal.addEventListener("abort", () => { clearTimeout(t); resolve(); }, { once: true });
+      });
+
+      result = { status: "completed" as const, bytesSent: cached.length, firstChunkAt: response.firstAudioSentAt };
+    } else {
+      const collected: Buffer[] = [];
+      try {
+        result = await streamSentenceToPlivo(
+          text,
+          ttsAbort.signal,
+          () => { response.firstAudioSentAt = Date.now(); },
+          collected
+        );
+      } catch (err) {
+        console.error("[MediaBridge] Welcome streaming error:", (err as Error).message);
+        result = { status: "completed" as const, bytesSent: 0, firstChunkAt: 0 };
+      }
+
+      if (
+        result.status === "completed" &&
+        !ttsAbort.signal.aborted &&
+        collected.length > 0
+      ) {
+        const fullAudio = Buffer.concat(collected);
+        if (fullAudio.length > 4_000) {
+          if (welcomeAudioCache.size >= WELCOME_CACHE_MAX_ENTRIES) {
+            const oldest = welcomeAudioCache.keys().next().value;
+            if (oldest) welcomeAudioCache.delete(oldest);
+          }
+          welcomeAudioCache.set(cacheKey, fullAudio);
+          log(`[MediaBridge] Welcome cached (${fullAudio.length}B) — next call will be instant`);
+          convo(`[AGENT WELCOME] CACHED for next call (${fullAudio.length}B, ${welcomeAudioCache.size}/${WELCOME_CACHE_MAX_ENTRIES} entries)`);
+        }
+      }
     }
 
+    welcomeStreaming = false;
     lastSpeechEndedAt = Date.now();
     if (activeResponse === response) activeResponse = null;
     phase = "listening";
@@ -747,7 +748,9 @@ async function handleCallSession(ws: WebSocket, callId: string): Promise<void> {
       }).catch((err) => console.error("[MediaBridge] DB write error:", (err as Error).message));
       sessionStore.append(callId, `Agent: ${text}`);
       conversationHistory.push({ role: "assistant", content: text });
-      log(`[MediaBridge] Welcome delivered (${result.bytesSent}B)`);
+      welcomeFinishedAt = Date.now();
+      log(`[MediaBridge] Welcome delivered (${result.bytesSent}B) — listening, check-in armed at ${POST_WELCOME_CHECKIN_MS}ms`);
+      armCheckInTimer();
     } else {
       log(`[MediaBridge] Welcome interrupted by candidate`);
     }
@@ -755,23 +758,42 @@ async function handleCallSession(ws: WebSocket, callId: string): Promise<void> {
     resetSilenceTimer();
   }
 
-  // -------------- Process user utterance (always through LLM) --------------
   async function processUserUtterance(transcript: string): Promise<void> {
     if (!transcript.trim() || isClosed || isTerminating) return;
 
-    // If a turn is already in flight, treat this as an in-progress merge.
-    // Abort the old LLM/TTS, hold the text, and let the finally-block in the
-    // existing turn flush it once it returns.
-    if (phase === "thinking" || phase === "speaking") {
-      log(`[MediaBridge] Late utterance during turn — aborting + merging: "${transcript}"`);
-      pendingUtterance = pendingUtterance
-        ? `${pendingUtterance} ${transcript}`
-        : transcript;
-      if (activeResponse) {
-        activeResponse.aborted = true;
-        activeResponse.llmAbort.abort();
-        activeResponse.ttsAbort.abort();
+    convo(
+      `\n┌─[CANDIDATE]──────────────────────────────────────────────\n` +
+      `│ "${transcript}"\n` +
+      `│ historyTurns=${conversationHistory.length} pendingPhase=${phase}\n` +
+      `└──────────────────────────────────────────────────────────`
+    );
+
+    const PENDING_MAX_WORDS = 40;
+    const appendPending = (next: string): void => {
+      const merged = pendingUtterance ? `${pendingUtterance} ${next}` : next;
+      const words = merged.trim().split(/\s+/);
+      pendingUtterance =
+        words.length > PENDING_MAX_WORDS
+          ? words.slice(-PENDING_MAX_WORDS).join(" ")
+          : merged;
+    };
+
+    if (phase === "thinking" && activeResponse) {
+      appendPending(transcript);
+      log(`[MediaBridge] Buffered during thinking (no audio yet): "${transcript}"`);
+      return;
+    }
+    if (phase === "speaking" && activeResponse) {
+      if (activeResponse.firstAudioSentAt === 0) {
+        appendPending(transcript);
+        log(`[MediaBridge] Buffered before any agent audio reached candidate: "${transcript}"`);
+        return;
       }
+      log(`[MediaBridge] Real barge-in during speaking — aborting + merging: "${transcript}"`);
+      appendPending(transcript);
+      activeResponse.aborted = true;
+      activeResponse.llmAbort.abort();
+      activeResponse.ttsAbort.abort();
       clearPlivoAudio();
       phase = "interrupted";
       return;
@@ -783,11 +805,18 @@ async function handleCallSession(ws: WebSocket, callId: string): Promise<void> {
     const utteranceReceivedAt = Date.now();
     const llmAbort = new AbortController();
     const ttsAbort = new AbortController();
-    const response: ActiveResponse = { aborted: false, llmAbort, ttsAbort };
+    const response: ActiveResponse = {
+      aborted: false,
+      llmAbort,
+      ttsAbort,
+      firstAudioSentAt: 0,
+      endAfterReply: false
+    };
     activeResponse = response;
 
+    let llmStallTimer: ReturnType<typeof setTimeout> | null = null;
+
     try {
-      // Persist user turn
       sequenceNumber++;
       prisma.callTurn.create({
         data: { callId, speaker: "user", sequence: sequenceNumber, text: transcript }
@@ -800,13 +829,15 @@ async function handleCallSession(ws: WebSocket, callId: string): Promise<void> {
         return;
       }
 
-      const phaseHint = getInterviewPhaseHint();
-      const llmHistory = phaseHint
-        ? [
-            ...conversationHistory,
-            { role: "system" as const, content: buildTurnInstruction(phaseHint) }
-          ]
-        : conversationHistory;
+      // Last 4 turns (≈2 Q+A pairs) is enough context for the next reply —
+      // phase detection lives in the system prompt, not in long history.
+      // Halving this from 8 cuts ~40% of input tokens per turn and shaves
+      // 150-300ms off Groq first-token latency.
+      const HISTORY_WINDOW = 4;
+      const llmHistory =
+        conversationHistory.length > HISTORY_WINDOW
+          ? conversationHistory.slice(-HISTORY_WINDOW)
+          : conversationHistory;
 
       const llmService =
         creds.llmProvider === "groq"
@@ -817,40 +848,46 @@ async function handleCallSession(ws: WebSocket, callId: string): Promise<void> {
               ? geminiLlmService
               : openaiService;
 
-      log(`[MediaBridge] LLM stream start (${creds.llmProvider}/${agent.llmModel}, phase=${interviewPhase})`);
+      log(`[MediaBridge] LLM stream start (${creds.llmProvider}/${agent.llmModel})`);
+      convo(
+        `[LLM] Stream start: provider=${creds.llmProvider} model=${agent.llmModel} ` +
+        `temp=${agent.llmTemperature} maxTokens=${agent.llmMaxTokens} ` +
+        `historyMsgs=${llmHistory.length}`
+      );
 
       let playbackChain: Promise<void> = Promise.resolve();
       const spokenSentences: string[] = [];
-      let closingDetected = false;
+      let endCallRequested = false;
       let firstSentenceQueued = false;
       let sawFirstToken = false;
+      let firstAudioAtMs = 0;
 
-      const fullReply = await llmService.streamNextTurn(
-        agent.systemPrompt,
-        llmHistory,
-        agent.llmModel,
-        agent.llmTemperature,
-        agent.llmMaxTokens,
-        (rawSentence) => {
+      const onSentenceCallback = (rawSentence: string) => {
           if (response.aborted || isClosed) return;
           if (!sawFirstToken) {
             sawFirstToken = true;
+            if (llmStallTimer) clearTimeout(llmStallTimer);
+            llmStallTimer = null;
             log(`[MediaBridge] First LLM token in ${Date.now() - utteranceReceivedAt}ms`);
           }
-          const sentence = sanitize(rawSentence);
-          if (!sentence) return;
+          const sanitized = sanitize(rawSentence);
+          if (!sanitized) return;
 
-          if (isClosingPhrase(sentence) && !closingDetected) {
-            closingDetected = true;
+          const { spoken, endRequested } = stripEndCallSentinel(sanitized);
+          if (endRequested && !endCallRequested) {
+            endCallRequested = true;
             isTerminating = true;
             pendingUtterance = "";
             if (utteranceTimer) clearTimeout(utteranceTimer);
+            log(`[MediaBridge] LLM emitted ${END_CALL_SENTINEL} — will end call after this reply plays`);
           }
 
-          log(`[MediaBridge] LLM sentence: "${sentence}"`);
+          if (!spoken) return;
+          const sentence = spoken;
 
-          // Queue this sentence on the playback chain so audio plays in order
-          // (sentence N finishes before sentence N+1 starts streaming).
+          log(`[MediaBridge] LLM sentence: "${sentence}"`);
+          convo(`[LLM] Sentence (+${Date.now() - utteranceReceivedAt}ms): "${sentence}"`);
+
           playbackChain = playbackChain.then(async () => {
             if (response.aborted || isClosed) return;
             if (!firstSentenceQueued) {
@@ -862,6 +899,10 @@ async function handleCallSession(ws: WebSocket, callId: string): Promise<void> {
               );
             }
             const result = await speakSentenceLive(sentence, response);
+            if (firstAudioAtMs === 0 && response.firstAudioSentAt > 0) {
+              firstAudioAtMs = response.firstAudioSentAt - utteranceReceivedAt;
+              convo(`[TURN] First audio reached candidate in ${firstAudioAtMs}ms (perceived response latency)`);
+            }
             if (result === "completed" && !response.aborted) {
               spokenSentences.push(sentence);
             }
@@ -871,46 +912,130 @@ async function handleCallSession(ws: WebSocket, callId: string): Promise<void> {
               console.error(`[MediaBridge] Playback chain error:`, e.message);
             }
           });
-        },
-        creds.llm.apiKey,
-        llmAbort.signal
-      ).catch((err) => {
-        const e = err as Error & { name?: string };
-        if (response.aborted || e?.name === "AbortError" || (e.message ?? "").toLowerCase().includes("abort")) {
-          log(`[MediaBridge] LLM aborted (barge-in)`);
-          return "";
+      };
+
+      // Per-provider first-token deadlines. Calibrated from observed baselines:
+      //   Groq Llama-8b ~300ms, Cerebras ~300ms, OpenAI gpt-4o-mini ~600ms,
+      //   Gemini Flash-Lite ~1100-1700ms (its system-prompt ingest is slower).
+      // The deadline must give headroom over baseline so a normal-but-slow turn
+      // is not killed by the watchdog. Groq raised to 6000ms because India-to-US
+      // network latency on some ISPs makes a single round trip 3-4s before any
+      // tokens stream — 1500ms was killing every turn on these networks.
+      const STALL_DEADLINE_BY_PROVIDER: Record<string, number> = {
+        groq: 6000,
+        cerebras: 1500,
+        openai: 2500,
+        gemini: 3500
+      };
+      const STALL_DEADLINE_MS =
+        STALL_DEADLINE_BY_PROVIDER[creds.llmProvider] ?? 2000;
+      const MAX_LLM_ATTEMPTS = 2;
+      const effectiveMaxTokens = Math.max(120, agent.llmMaxTokens);
+
+      let fullReply = "";
+      for (let attempt = 1; attempt <= MAX_LLM_ATTEMPTS; attempt++) {
+        if (response.aborted || isClosed || sawFirstToken) break;
+        const innerAbort = new AbortController();
+        const onOuterAbort = () => innerAbort.abort();
+        response.llmAbort.signal.addEventListener("abort", onOuterAbort);
+        let stallFired = false;
+        if (llmStallTimer) clearTimeout(llmStallTimer);
+        llmStallTimer = setTimeout(() => {
+          if (sawFirstToken || response.aborted || isClosed) return;
+          stallFired = true;
+          const willRetry = attempt < MAX_LLM_ATTEMPTS;
+          console.warn(
+            `[MediaBridge] LLM stall #${attempt} (>${STALL_DEADLINE_MS}ms, ${creds.llmProvider}/${agent.llmModel}) — ` +
+            (willRetry ? "retrying on fresh socket" : "giving up")
+          );
+          convo(`[LLM] STALL #${attempt} after ${STALL_DEADLINE_MS}ms — ${willRetry ? "retry" : "give up"}`);
+          try { innerAbort.abort(); } catch { /* ignore */ }
+        }, STALL_DEADLINE_MS);
+
+        // On retry, trim history aggressively — smaller context = faster
+        // first-token, which is exactly what we need to recover from a stall.
+        const historyForAttempt =
+          attempt === 1 ? llmHistory : llmHistory.slice(-4);
+
+        try {
+          fullReply = await llmService.streamNextTurn(
+            agent.systemPrompt,
+            historyForAttempt,
+            agent.llmModel,
+            agent.llmTemperature,
+            effectiveMaxTokens,
+            onSentenceCallback,
+            creds.llm.apiKey,
+            innerAbort.signal
+          );
+          if (llmStallTimer) clearTimeout(llmStallTimer);
+          llmStallTimer = null;
+          response.llmAbort.signal.removeEventListener("abort", onOuterAbort);
+          break;
+        } catch (err) {
+          if (llmStallTimer) clearTimeout(llmStallTimer);
+          llmStallTimer = null;
+          response.llmAbort.signal.removeEventListener("abort", onOuterAbort);
+          const e = err as Error & { name?: string };
+          const isAbortErr =
+            e?.name === "AbortError" || (e.message ?? "").toLowerCase().includes("abort");
+          if (response.aborted) {
+            log(`[MediaBridge] LLM aborted (barge-in)`);
+            fullReply = "";
+            break;
+          }
+          if (stallFired && attempt < MAX_LLM_ATTEMPTS) {
+            continue;
+          }
+          if (isAbortErr) {
+            fullReply = "";
+            break;
+          }
+          console.error("[MediaBridge] LLM error:", e.message);
+          fullReply = "";
+          break;
         }
-        console.error("[MediaBridge] LLM error:", e.message);
-        return "";
-      });
+      }
 
       await playbackChain;
 
-      // Persist whatever the candidate actually heard
+      const fallbackReply = response.aborted
+        ? ""
+        : stripEndCallSentinel(sanitize(fullReply.trim())).spoken;
       const assistantTurnText =
         spokenSentences.length > 0
           ? spokenSentences.join(" ").trim()
-          : response.aborted
-            ? ""
-            : sanitize(fullReply.trim());
+          : fallbackReply;
 
       if (assistantTurnText) {
-        syncConfiguredQuestionState(assistantTurnText);
-        updatePhaseFromAssistantText(assistantTurnText);
         conversationHistory.push({ role: "assistant", content: assistantTurnText });
         sequenceNumber++;
         prisma.callTurn.create({
           data: { callId, speaker: "assistant", sequence: sequenceNumber, text: assistantTurnText }
         }).catch((err) => console.error("[MediaBridge] DB write error:", (err as Error).message));
         sessionStore.append(callId, `Agent: ${assistantTurnText}`);
+        const totalMs = Date.now() - utteranceReceivedAt;
+        const playbackMs = firstAudioAtMs > 0 ? totalMs - firstAudioAtMs : totalMs;
+        convo(
+          `\n┌─[AGENT]──────────────────────────────────────────────────\n` +
+          `│ "${assistantTurnText}"\n` +
+          `│ sentences=${spokenSentences.length} aborted=${response.aborted} endRequested=${endCallRequested}\n` +
+          `│ perceivedResponse=${firstAudioAtMs > 0 ? firstAudioAtMs + "ms" : "n/a"} ` +
+          `playback=${playbackMs}ms turnTotal=${totalMs}ms\n` +
+          `└──────────────────────────────────────────────────────────`
+        );
+      } else if (response.aborted) {
+        convo(`[AGENT] Reply aborted (barge-in) — nothing persisted`);
+      } else {
+        convo(`[AGENT] Empty reply from LLM (no spoken sentences, no fullReply)`);
       }
 
       if (!response.aborted) {
         resetSilenceTimer();
       }
 
-      if (closingDetected && !response.aborted) {
-        log(`[MediaBridge] Closing phrase from LLM — ending call in 1500ms`);
+      if (endCallRequested && !response.aborted) {
+        log(`[MediaBridge] LLM requested end-of-call — hanging up in 1500ms`);
         setTimeout(() => { void endCall("completed"); }, 1500);
       }
     } catch (err) {
@@ -923,11 +1048,11 @@ async function handleCallSession(ws: WebSocket, callId: string): Promise<void> {
         console.error("[MediaBridge] Turn processing error:", e.message);
       }
     } finally {
+      if (llmStallTimer) clearTimeout(llmStallTimer);
+      llmStallTimer = null;
       if (activeResponse === response) activeResponse = null;
       if (!isClosed) phase = "listening";
 
-      // If a barge-in queued more candidate text while we were tearing down,
-      // process it now as the next turn (no canned dispatcher — straight to LLM).
       if (pendingUtterance.trim() && !isClosed && !isTerminating && !utteranceTimer) {
         const merged = pendingUtterance.trim();
         pendingUtterance = "";
@@ -937,7 +1062,6 @@ async function handleCallSession(ws: WebSocket, callId: string): Promise<void> {
     }
   }
 
-  // -------------- Barge-in --------------
   function bargeInCurrentResponse(reason: string): void {
     if (!activeResponse) return;
     interruptionCount++;
@@ -951,21 +1075,30 @@ async function handleCallSession(ws: WebSocket, callId: string): Promise<void> {
     phase = "interrupted";
   }
 
-  // -------------- End-of-turn grace (tight, ~500 ms typical) --------------
+  function candidateCouldHearAgent(): boolean {
+    if (!activeResponse) return false;
+    if (phase !== "speaking") return false;
+    return activeResponse.firstAudioSentAt > 0;
+  }
+
   function getEndOfTurnGraceMs(text: string): number {
     const wc = countWords(text);
-    if (wc <= 2) return 200;                          // "yes", "okay" → fast turn
-    if (looksLikeIncompleteThought(text)) return 1000; // ends with a conjunction
-    if (interviewPhase === "introduction" && wc < 5) return 800;
-    if (wc <= 6) return 450;
-    return 600;
+    // Wait long enough for natural mid-sentence pauses (0.5-1.5s) before
+    // firing the LLM. Previous values (100-250ms) caused the agent to
+    // interrupt candidates who paused briefly to think.
+    if (wc <= 2) return 800;   // short utterance — wait longer to be sure
+    if (wc <= 6) return 1000;  // medium utterance — generous pause budget
+    return 1200;               // long utterance — they're clearly thinking
   }
 
-  function getContinuationExtensionMs(): number {
-    return 900; // candidate paused briefly mid-thought; allow merge
+  function getContinuationExtensionMs(text: string): number {
+    const trimmed = text.trim();
+    // Extension applied when candidate starts speaking again during the grace
+    // window — bumped up so a 1-2s thinking pause is comfortably absorbed.
+    if (/[.!?]$/.test(trimmed) || countWords(trimmed) >= 8) return 600;
+    return 1000;
   }
 
-  // -------------- STT fragment handling --------------
   function handleTranscriptFragment(
     transcript: string,
     metadata: { isFinal?: boolean; speechFinal?: boolean } = {}
@@ -974,17 +1107,37 @@ async function handleCallSession(ws: WebSocket, callId: string): Promise<void> {
     const text = transcript.trim();
     if (!text || isClosed) return;
 
-    // Drop echoes that arrive right after the agent stopped speaking
+    convo(
+      `[STT] Fragment from ${agent.sttProvider}: "${text}" ` +
+      `(phase=${phase}, welcomeStreaming=${welcomeStreaming}, ` +
+      `isFinal=${metadata.isFinal ?? "-"}, speechFinal=${metadata.speechFinal ?? "-"})`
+    );
+
     if (
       lastSpeechEndedAt > 0 &&
       Date.now() - lastSpeechEndedAt < POST_SPEECH_ECHO_GUARD_MS &&
       isLikelyAgentEcho(text)
     ) {
       log(`[MediaBridge] Post-speech echo dropped: "${text}"`);
+      convo(`[STT] DROPPED (post-speech echo +${Date.now() - lastSpeechEndedAt}ms): "${text}"`);
       return;
     }
 
-    if (text.length <= 1) return; // single-char STT noise
+    if (text.length <= 1) {
+      convo(`[STT] DROPPED (single-char noise): "${text}"`);
+      return;
+    }
+
+    if (isStuckRepetitionLoop(text)) {
+      convo(`[STT] DROPPED (stuck-repetition loop, STT decoder noise): "${text.slice(0, 80)}…"`);
+      return;
+    }
+
+    const rawWordCount = text.trim().split(/\s+/).filter(Boolean).length;
+    if (rawWordCount > RAW_TRANSCRIPT_MAX_WORDS) {
+      convo(`[STT] DROPPED (raw fragment ${rawWordCount} words > ${RAW_TRANSCRIPT_MAX_WORDS}, hallucination): "${text.slice(0, 80)}…"`);
+      return;
+    }
 
     if (isTerminating) {
       log(`[MediaBridge] Ignoring fragment during termination: "${text}"`);
@@ -994,7 +1147,6 @@ async function handleCallSession(ws: WebSocket, callId: string): Promise<void> {
     const n = normalize(text);
     const now = Date.now();
 
-    // Duplicate STT guard
     if (n && n === lastTranscriptNormalized && now - lastTranscriptAt <= DUPLICATE_STT_WINDOW_MS) {
       log(`[MediaBridge] Duplicate STT fragment dropped: "${text}"`);
       return;
@@ -1003,23 +1155,42 @@ async function handleCallSession(ws: WebSocket, callId: string): Promise<void> {
     lastTranscriptAt = now;
 
     log(`[MediaBridge] STT final transcript: "${text}"`);
+    cancelCheckInTimer();
 
-    // Barge-in path
-    if (phase === "speaking" || phase === "thinking") {
-      const elapsed = now - speechStartedAt;
-      if (phase === "speaking" && elapsed < INTERRUPT_LOCKOUT_MS) {
-        log(`[MediaBridge] Within ${INTERRUPT_LOCKOUT_MS}ms speech-start lockout — ignoring as echo`);
+    if (welcomeStreaming) {
+      log(`[MediaBridge] Transcript during welcome — dropped (likely echo): "${text}"`);
+      convo(`[STT] DROPPED (welcome streaming, treated as echo): "${text}"`);
+      return;
+    }
+
+    if (isLikelyAgentEcho(text)) {
+      log(`[MediaBridge] Agent echo — dropped: "${text}"`);
+      convo(`[STT] DROPPED (agent echo, word-overlap match): "${text}"`);
+      return;
+    }
+
+    // Agent thinking, or speaking but no audio has reached candidate yet:
+    // buffer instead of aborting — barge-in must wait for real agent audio.
+    if (phase === "thinking" || (phase === "speaking" && !candidateCouldHearAgent())) {
+      pendingUtterance = pendingUtterance ? `${pendingUtterance} ${text}` : text;
+      log(`[MediaBridge] Buffered (phase=${phase}, no audio out yet): "${pendingUtterance}"`);
+      return;
+    }
+
+    if (phase === "speaking") {
+      const elapsedSinceFirstAudio = activeResponse ? now - activeResponse.firstAudioSentAt : 0;
+      if (elapsedSinceFirstAudio < INTERRUPT_LOCKOUT_MS) {
+        log(`[MediaBridge] Within ${INTERRUPT_LOCKOUT_MS}ms of first audio — ignoring as echo`);
         return;
       }
-      if (isLikelyAgentEcho(text)) {
-        log(`[MediaBridge] Agent echo while speaking — dropped`);
+      // Mechanical noise floor: single-word transcripts during agent speech
+      // are overwhelmingly STT phantoms. Require ≥2 words to barge in.
+      const wc = countWords(text);
+      if (wc < 2) {
+        log(`[MediaBridge] Sub-2-word transcript during speaking ("${text}") — phantom, not barging`);
         return;
       }
-      if (isFillerOnly(text)) {
-        log(`[MediaBridge] Filler-only while speaking ("${text}") — not barging`);
-        return;
-      }
-      bargeInCurrentResponse(`Candidate spoke (${countWords(text)} words): "${text}"`);
+      bargeInCurrentResponse(`Candidate spoke (${wc} words) +${elapsedSinceFirstAudio}ms after first audio: "${text}"`);
       pendingUtterance = pendingUtterance ? `${pendingUtterance} ${text}` : text;
       if (utteranceTimer) clearTimeout(utteranceTimer);
       utteranceTimer = setTimeout(() => {
@@ -1032,15 +1203,8 @@ async function handleCallSession(ws: WebSocket, callId: string): Promise<void> {
       return;
     }
 
-    if (isHoldPhrase(text)) {
-      log(`[MediaBridge] Hold phrase — extending silence timer`);
-      resetSilenceTimerExtended();
-      return;
-    }
-
     resetSilenceTimer();
 
-    // Normal accumulate-and-debounce path
     pendingUtterance = pendingUtterance ? `${pendingUtterance} ${text}` : text;
     log(`[MediaBridge] STT accumulated: "${pendingUtterance}"`);
 
@@ -1055,12 +1219,6 @@ async function handleCallSession(ws: WebSocket, callId: string): Promise<void> {
     }, graceMs);
   }
 
-  /**
-   * Sarvam fires this synchronously alongside the transcript; Deepgram fires
-   * it on UtteranceEnd. We don't double-process here — handleTranscriptFragment
-   * already scheduled the grace timer. This is just a safety hook for STT
-   * providers that emit utterance-end without a transcript event.
-   */
   function handleUtteranceEnd(): void {
     if (isClosed || isTerminating) return;
     if (!pendingUtterance.trim() || utteranceTimer) return;
@@ -1070,31 +1228,49 @@ async function handleCallSession(ws: WebSocket, callId: string): Promise<void> {
     void processUserUtterance(full);
   }
 
-  /**
-   * Fired by Sarvam VAD (and Deepgram SpeechStarted) when the candidate
-   * starts vocalizing. Two roles:
-   *   (1) BARGE-IN — if the agent is speaking, drop audio and listen.
-   *   (2) CONTINUATION — if we're inside the post-VAD grace window, the
-   *       candidate paused briefly mid-thought; extend the grace so the
-   *       next chunk merges with the partial.
-   */
   function handleSpeechStarted(): void {
     if (isClosed || isTerminating) return;
     log(`[MediaBridge] STT speech started`);
+    cancelCheckInTimer();
 
-    if ((phase === "speaking" || phase === "thinking") && activeResponse) {
-      const elapsed = Date.now() - speechStartedAt;
-      if (phase === "speaking" && elapsed < INTERRUPT_LOCKOUT_MS) {
-        log(`[MediaBridge] Speech-start within ${INTERRUPT_LOCKOUT_MS}ms lockout — ignoring`);
+    if (welcomeStreaming) {
+      log(`[MediaBridge] Speech-start during welcome — ignored (welcome is uninterruptible)`);
+      return;
+    }
+
+    if (phase === "thinking") {
+      log(`[MediaBridge] Speech-start during thinking — buffering (no abort)`);
+      return;
+    }
+
+    // Optional fast VAD barge-in: trades 500-900ms of latency for one extra
+    // false-positive risk window (Sarvam fires phantom START_SPEECH ~800-1300ms
+    // after TTS begins, on speakerphone echo). Off by default.
+    if (phase === "speaking") {
+      if (process.env.MEDIABRIDGE_VAD_BARGE_IN === "1" && activeResponse) {
+        const minMs = Number(process.env.MEDIABRIDGE_VAD_BARGE_MIN_MS ?? "1500");
+        const elapsedFirstAudio = activeResponse.firstAudioSentAt > 0
+          ? Date.now() - activeResponse.firstAudioSentAt
+          : 0;
+        const sinceLastAgentSpeech = lastSpeechEndedAt > 0
+          ? Date.now() - lastSpeechEndedAt
+          : Number.POSITIVE_INFINITY;
+        if (elapsedFirstAudio > minMs && sinceLastAgentSpeech > 800) {
+          log(`[MediaBridge] Fast VAD barge-in: speech-start +${elapsedFirstAudio}ms after first audio`);
+          convo(`[STT] FAST BARGE-IN via VAD speech-start (+${elapsedFirstAudio}ms after first audio)`);
+          bargeInCurrentResponse(`VAD speech-start +${elapsedFirstAudio}ms`);
+          return;
+        }
+        log(`[MediaBridge] Speech-start ignored (elapsed=${elapsedFirstAudio}ms, sinceLastAgent=${Number.isFinite(sinceLastAgentSpeech) ? sinceLastAgentSpeech : "∞"}ms — within phantom window)`);
         return;
       }
-      bargeInCurrentResponse(`Speech started while ${phase} (+${elapsed}ms)`);
+      log(`[MediaBridge] Speech-start during speaking — informational only (waiting for transcript before barge-in)`);
       return;
     }
 
     if (utteranceTimer && pendingUtterance.trim()) {
       clearTimeout(utteranceTimer);
-      const ext = getContinuationExtensionMs();
+      const ext = getContinuationExtensionMs(pendingUtterance);
       log(`[MediaBridge] Speech-start during grace — extending by ${ext}ms (continuation)`);
       utteranceTimer = setTimeout(() => {
         if (!pendingUtterance.trim()) return;
@@ -1106,13 +1282,14 @@ async function handleCallSession(ws: WebSocket, callId: string): Promise<void> {
     }
   }
 
-  // -------------- STT connect --------------
   function connectStt(): void {
     if (isClosed) return;
     if (!creds.stt.apiKey) {
       console.warn(`[MediaBridge] ${agent.sttProvider} STT key missing — STT disabled`);
+      convo(`[STT] DISABLED — no API key for ${agent.sttProvider}. Candidate audio will NOT be transcribed.`);
       return;
     }
+    convo(`[STT] Connecting to ${agent.sttProvider} model=${agent.sttModel} lang=${agent.language}`);
 
     if (agent.sttProvider === "sarvam") {
       sttWs = sarvamSttService.startStreamingSession(
@@ -1177,22 +1354,62 @@ async function handleCallSession(ws: WebSocket, callId: string): Promise<void> {
 
   connectStt();
 
+  // Eagerly open ONE Cartesia WS for the lifetime of this call. The handshake
+  // overlaps with Plivo's connect-and-first-media setup (which we're going to
+  // block on anyway), so by the time the welcome fires the WS is already
+  // warm. Every sentence in the call will reuse this socket — saving the
+  // 200–3500 ms TLS-handshake-per-sentence cost.
+  let cartesiaSession: CartesiaTtsSession | null = null;
+  if (agent.ttsProvider === "cartesia" && creds.tts.apiKey) {
+    cartesiaSession = new CartesiaTtsSession(creds.tts.apiKey);
+    void cartesiaSession.ensureOpen().catch((err) => {
+      console.error(`[MediaBridge] Cartesia session pre-open failed: ${(err as Error).message}. ` +
+        `Falling back to per-sentence WS.`);
+      cartesiaSession = null;
+    });
+  }
+
   if (agent.callTimeoutSeconds > 0) {
     callTimeoutTimer = setTimeout(() => {
       void endCall("timeout");
     }, agent.callTimeoutSeconds * 1000);
   }
 
-  // -------------- End of call --------------
   async function endCall(reason: string): Promise<void> {
     if (isClosed) return;
     isClosed = true;
     phase = "ending";
-    log(`[MediaBridge] Call ended: reason=${reason}, interruptions=${interruptionCount}`);
+    log(
+      `[MediaBridge] Call ended: reason=${reason}, interruptions=${interruptionCount}, ` +
+      `mediaEvents=${plivoMediaEventsReceived}, sttBytesForwarded=${sttBytesForwarded}B, ` +
+      `welcomeSent=${welcomeSent}, checkInFired=${checkInFired}`
+    );
+
+    const transcriptLines = conversationHistory
+      .map((m, i) => `  ${i + 1}. ${m.role === "assistant" ? "AGENT    " : m.role === "user" ? "CANDIDATE" : "SYSTEM   "}: ${m.content}`)
+      .join("\n");
+    convo(
+      `\n══════════════════════════════════════════════════════════\n` +
+      ` CALL ENDED — reason=${reason}\n` +
+      ` call=${callId} agent="${agent.name}"\n` +
+      ` providers: stt=${agent.sttProvider}/${agent.sttModel} llm=${creds.llmProvider}/${agent.llmModel} tts=${agent.ttsProvider}/${agent.ttsModel}\n` +
+      ` stats: mediaEvents=${plivoMediaEventsReceived} sttBytes=${sttBytesForwarded}B interruptions=${interruptionCount} ` +
+      `welcomeSent=${welcomeSent} checkInFired=${checkInFired}\n` +
+      ` final pending="${pendingUtterance.slice(0, 40)}"\n` +
+      `── transcript (${conversationHistory.length} turns) ──\n` +
+      (transcriptLines || "  (empty)") +
+      `\n══════════════════════════════════════════════════════════\n`
+    );
 
     if (silenceTimer) clearTimeout(silenceTimer);
     if (callTimeoutTimer) clearTimeout(callTimeoutTimer);
     if (utteranceTimer) clearTimeout(utteranceTimer);
+    if (checkInTimer) clearTimeout(checkInTimer);
+
+    if (cartesiaSession) {
+      cartesiaSession.close();
+      cartesiaSession = null;
+    }
 
     if (activeResponse) {
       activeResponse.aborted = true;
@@ -1215,14 +1432,39 @@ async function handleCallSession(ws: WebSocket, callId: string): Promise<void> {
     await finalizeCallRecord(callId, reason, agent);
   }
 
-  // -------------- Plivo media WebSocket inbound handler --------------
+  function cancelCheckInTimer(): void {
+    if (checkInTimer) {
+      clearTimeout(checkInTimer);
+      checkInTimer = null;
+    }
+  }
+
+  function armCheckInTimer(): void {
+    cancelCheckInTimer();
+    if (checkInFired || isClosed || isTerminating) return;
+    checkInTimer = setTimeout(() => {
+      checkInTimer = null;
+      if (checkInFired || isClosed || isTerminating) return;
+      if (phase !== "listening") return;
+      if (pendingUtterance.trim()) return; // candidate already speaking
+      if (activeResponse) return;            // a turn is already in flight
+      checkInFired = true;
+      log(`[MediaBridge] Post-welcome silence ${POST_WELCOME_CHECKIN_MS}ms — sending check-in via LLM`);
+      void processUserUtterance("[The candidate has not responded yet — please ask one short, warm sentence to check if they can hear you, then continue the screening.]");
+    }, POST_WELCOME_CHECKIN_MS);
+  }
+
+  const wsOpenedAt = Date.now();
+  log(`[MediaBridge] Plivo media WS attached for call ${callId}`);
+
   ws.on("message", (raw, isBinary) => {
     if (isBinary) {
-      // Some Plivo deployments forward audio as binary frames
       if (sttWs) {
-        if (agent.sttProvider === "cartesia") cartesiaSttService.sendAudio(sttWs, raw as Buffer);
-        else if (agent.sttProvider === "sarvam") sarvamSttService.sendAudio(sttWs, raw as Buffer);
-        else deepgramService.sendAudio(sttWs, raw as Buffer);
+        const buf = raw as Buffer;
+        sttBytesForwarded += buf.length;
+        if (agent.sttProvider === "cartesia") cartesiaSttService.sendAudio(sttWs, buf);
+        else if (agent.sttProvider === "sarvam") sarvamSttService.sendAudio(sttWs, buf);
+        else deepgramService.sendAudio(sttWs, buf);
       }
       return;
     }
@@ -1244,7 +1486,9 @@ async function handleCallSession(ws: WebSocket, callId: string): Promise<void> {
         }
 
         case "media":
-          // First media event also kicks the welcome if start didn't fire first
+          plivoMediaEventsReceived++;
+          if (firstMediaAt === 0) firstMediaAt = Date.now();
+          lastMediaAt = Date.now();
           if (!welcomeSent) {
             streamSid = (msg as unknown as Record<string, unknown>).streamId as string
               ?? msg.streamSid ?? streamSid;
@@ -1256,19 +1500,24 @@ async function handleCallSession(ws: WebSocket, callId: string): Promise<void> {
           if (msg.media?.payload) {
             const audioChunk = Buffer.from(msg.media.payload, "base64");
             if (sttWs) {
+              sttBytesForwarded += audioChunk.length;
               if (agent.sttProvider === "cartesia") cartesiaSttService.sendAudio(sttWs, audioChunk);
               else if (agent.sttProvider === "sarvam") sarvamSttService.sendAudio(sttWs, audioChunk);
               else deepgramService.sendAudio(sttWs, audioChunk);
             }
           }
+          if (plivoMediaEventsReceived % 500 === 0) {
+            log(`[MediaBridge] Plivo media heartbeat: ${plivoMediaEventsReceived} events received, ${sttBytesForwarded}B forwarded to STT`);
+          }
           break;
 
         case "stop":
-          log(`[MediaBridge] Plivo stop event for call ${callId}`);
+          log(`[MediaBridge] Plivo STOP event for call ${callId} — Plivo says the call ended`);
           void endCall("completed");
           break;
 
         default:
+          log(`[MediaBridge] Plivo unknown event "${msg.event}" — ignoring`);
           break;
       }
     } catch (err) {
@@ -1276,17 +1525,33 @@ async function handleCallSession(ws: WebSocket, callId: string): Promise<void> {
     }
   });
 
-  ws.on("close", () => { void endCall("disconnected"); });
+  ws.on("close", (code: number, reasonBuf: Buffer) => {
+    const reason = reasonBuf?.toString() || "(no reason given)";
+    const wasClean = code === 1000 || code === 1001;
+    const lifetimeMs = Date.now() - wsOpenedAt;
+    const sinceLastMediaMs = lastMediaAt > 0 ? Date.now() - lastMediaAt : -1;
+    log(
+      `[MediaBridge] Plivo WS CLOSE: code=${code} reason="${reason}" ` +
+      `clean=${wasClean} lifetime=${lifetimeMs}ms ` +
+      `mediaEvents=${plivoMediaEventsReceived} sttBytes=${sttBytesForwarded}B ` +
+      `firstMediaAt=${firstMediaAt > 0 ? `+${firstMediaAt - wsOpenedAt}ms` : "never"} ` +
+      `lastMediaAt=${sinceLastMediaMs >= 0 ? `${sinceLastMediaMs}ms ago` : "never"} ` +
+      `welcomeSent=${welcomeSent} welcomeFinishedAt=${welcomeFinishedAt > 0 ? `${Date.now() - welcomeFinishedAt}ms ago` : "n/a"} ` +
+      `phase=${phase} pending="${pendingUtterance.slice(0, 40)}" ` +
+      `weClosed=${isClosed}`
+    );
+    if (!isClosed) {
+      log(`[MediaBridge] Plivo closed our WS while we were still active — treating as candidate disconnect`);
+    }
+    void endCall(isClosed ? "self-close" : "disconnected");
+  });
   ws.on("error", (err) => {
-    console.error("[MediaBridge] Plivo WebSocket error:", err.message);
+    console.error(`[MediaBridge] Plivo WebSocket error:`, err.message);
     void endCall("error");
   });
 }
 
-// ============================================================================
-// Gemini-Live engine (speech-to-speech) — unchanged path, unaffected by
-// the cache/canned-reply removals (Gemini Live is already streaming-native).
-// ============================================================================
+// Gemini-Live engine: speech-to-speech path, bypasses the STT/LLM/TTS pipeline.
 function handleGeminiSession(
   ws: WebSocket,
   callId: string,

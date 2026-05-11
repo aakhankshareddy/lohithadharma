@@ -1,0 +1,16 @@
+node_modules
+**/node_modules
+**/dist
+.env
+.env.local
+.git
+.github
+apps/web
+*.log
+docs
+docker-compose.yml
+extract.js
+application_code_dump.txt
+README.md
+AGENT_CALL_FLOW.md
+memory

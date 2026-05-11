@@ -5,12 +5,33 @@ import type { ConversationMessage } from "./OpenAIService.js";
 const GROQ_BASE_URL = "https://api.groq.com/openai/v1";
 
 export class GroqService {
+  // Cache one OpenAI SDK client per key so the keep-alive socket survives
+  // across calls — fresh clients re-pay DNS+TCP+TLS on every request and
+  // turn 250ms first-token latency into ~3.8s.
+  private clients = new Map<string, OpenAI>();
+
   private getClient(apiKey?: string): OpenAI {
     const key = apiKey || env.GROQ_API_KEY;
     if (!key) {
       throw new Error("GROQ_API_KEY is not configured.");
     }
-    return new OpenAI({ apiKey: key, baseURL: GROQ_BASE_URL });
+    const cached = this.clients.get(key);
+    if (cached) return cached;
+    const client = new OpenAI({
+      apiKey: key,
+      baseURL: GROQ_BASE_URL,
+      maxRetries: 1,
+      timeout: 20_000
+    });
+    this.clients.set(key, client);
+    return client;
+  }
+
+  async warmup(apiKey?: string): Promise<void> {
+    const key = apiKey || env.GROQ_API_KEY;
+    if (!key) return;
+    const client = this.getClient(key);
+    await client.models.list();
   }
 
   private buildMessages(
@@ -68,10 +89,12 @@ export class GroqService {
       "- Ask only ONE question at a time. No bullet points, no lists.",
       "",
       "ENDING THE CALL (call control):",
-      "- If the candidate clearly asks to stop, hang up, end the call, call back later, or says they're not available right now, reply with ONE warm goodbye sentence (e.g., \"No problem, we will connect later — thank you.\" or \"Thanks for your time, have a great day.\"). Do not ask another question.",
-      "- If the candidate has answered all configured technical questions, close with a brief thank-you-and-goodbye sentence.",
-      "- If the candidate has skipped four questions in a row, kindly thank them, suggest more preparation might help, and say goodbye in one sentence.",
-      "- A goodbye sentence (\"have a good day\", \"goodbye\", \"thank you for your time\", etc.) is the signal the bridge uses to hang up — only say goodbye when you actually want the call to end.",
+      "- You are responsible for deciding when this call should end. The bridge will only hang up when you tell it to.",
+      "- End the call when ANY of these is true: (a) the candidate clearly asks to stop, hang up, or be called back later; (b) the candidate says they are busy / not available now; (c) you have asked all the technical questions and gathered the candidate's answers; (d) the candidate has skipped or refused to answer four questions in a row; (e) the candidate is non-responsive across multiple turns.",
+      "- To end the call, append the literal token <<END_CALL>> at the very end of your reply, AFTER your goodbye sentence. Example: \"Thanks for your time, have a great day. <<END_CALL>>\"",
+      "- The token is a control signal — it is automatically removed before the audio is spoken, the candidate will NEVER hear it. Do not say it aloud, do not describe it, just include the literal characters at the end.",
+      "- Only emit <<END_CALL>> when you really want the call to end. If you are unsure, do not emit it — keep the conversation going.",
+      "- When you emit <<END_CALL>>, your reply must be ONE warm, natural goodbye sentence — do not ask another question.",
       "",
       "LANGUAGE — ENGLISH ONLY:",
       "- This call is English-only. If the transcript is transliterated non-English (Hindi/Telugu/Tamil/Kannada/Malayalam/Bengali/etc.) or words that don't form a valid English sentence, reply: \"Sorry, this call is in English only — could you please answer in English?\"",
@@ -124,7 +147,11 @@ export class GroqService {
       messages,
       temperature,
       max_tokens: maxTokens,
-      stream: true
+      stream: true,
+      // Groq emits a final chunk with usage stats when this is enabled. We use
+      // it to log cached_tokens — confirms whether prompt caching is hitting.
+      // A healthy cache hit on turn 2+ should show cached >= ~80% of prompt.
+      stream_options: { include_usage: true }
     }, signal ? { signal } : undefined);
 
     let buffer = "";
@@ -132,6 +159,15 @@ export class GroqService {
     const sentenceEnders = /([.!?])\s/;
 
     for await (const chunk of stream) {
+      const usage = (chunk as { usage?: { prompt_tokens?: number; completion_tokens?: number; prompt_tokens_details?: { cached_tokens?: number } } }).usage;
+      if (usage) {
+        const cached = usage.prompt_tokens_details?.cached_tokens ?? 0;
+        const prompt = usage.prompt_tokens ?? 0;
+        const completion = usage.completion_tokens ?? 0;
+        const hitPct = prompt > 0 ? Math.round((cached / prompt) * 100) : 0;
+        console.log(`[Groq] tokens prompt=${prompt} cached=${cached} (${hitPct}%) completion=${completion}`);
+      }
+
       const token = chunk.choices[0]?.delta?.content ?? "";
       if (!token) continue;
 

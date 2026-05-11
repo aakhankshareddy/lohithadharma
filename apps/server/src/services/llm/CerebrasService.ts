@@ -15,12 +15,20 @@ const CEREBRAS_BASE_URL = "https://api.cerebras.ai/v1";
  * 1 RPM — not usable for live calls).
  */
 export class CerebrasService {
+  // See GroqService.clients — caching the SDK client per key keeps the HTTP
+  // connection pool warm across calls.
+  private clients = new Map<string, OpenAI>();
+
   private getClient(apiKey?: string): OpenAI {
     const key = apiKey || env.CEREBRAS_API_KEY;
     if (!key) {
       throw new Error("CEREBRAS_API_KEY is not configured.");
     }
-    return new OpenAI({ apiKey: key, baseURL: CEREBRAS_BASE_URL });
+    const cached = this.clients.get(key);
+    if (cached) return cached;
+    const client = new OpenAI({ apiKey: key, baseURL: CEREBRAS_BASE_URL, timeout: 12_000, maxRetries: 1 });
+    this.clients.set(key, client);
+    return client;
   }
 
   private buildMessages(
@@ -78,6 +86,14 @@ export class CerebrasService {
       "- For non-technical responses, combine acknowledgment + reply into ONE sentence (e.g. \"Got it, please go ahead.\").",
       "- Never reply with a standalone acknowledgment like \"That makes sense.\" followed by another sentence. Merge into one.",
       "- Ask only ONE question at a time. No bullet points, no lists.",
+      "",
+      "ENDING THE CALL (call control):",
+      "- You are responsible for deciding when this call should end. The bridge will only hang up when you tell it to.",
+      "- End the call when ANY of these is true: (a) the candidate clearly asks to stop, hang up, or be called back later; (b) the candidate says they are busy / not available now; (c) you have asked all the technical questions and gathered the candidate's answers; (d) the candidate has skipped or refused to answer four questions in a row; (e) the candidate is non-responsive across multiple turns.",
+      "- To end the call, append the literal token <<END_CALL>> at the very end of your reply, AFTER your goodbye sentence. Example: \"Thanks for your time, have a great day. <<END_CALL>>\"",
+      "- The token is a control signal — it is automatically removed before the audio is spoken, the candidate will NEVER hear it. Do not say it aloud, do not describe it, just include the literal characters at the end.",
+      "- Only emit <<END_CALL>> when you really want the call to end. If you are unsure, do not emit it — keep the conversation going.",
+      "- When you emit <<END_CALL>>, your reply must be ONE warm, natural goodbye sentence — do not ask another question.",
       "",
       "LANGUAGE — ENGLISH ONLY:",
       "- This call is English-only. If the transcript is transliterated non-English (Hindi/Telugu/Tamil/Kannada/Malayalam/Bengali/etc.) or words that don't form a valid English sentence, reply: \"Sorry, this call is in English only — could you please answer in English?\"",

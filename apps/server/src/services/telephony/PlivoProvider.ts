@@ -20,6 +20,10 @@ export class PlivoProvider implements ITelephonyProvider {
     const answerUrl = `${env.SERVER_URL}/api/webhooks/plivo/answer/${request.callId}`;
     const statusCallbackUrl = `${env.SERVER_URL}/api/webhooks/plivo/status`;
 
+    // Krisp Noise Suppression — removes background voices, traffic, fans, echo
+    // BEFORE audio reaches our server. Cleaner audio → better STT → better LLM.
+    // Requires Krisp addon to be enabled on the Plivo account ($0.005/min extra).
+    // Plivo silently ignores this param if Krisp is not provisioned.
     const response = await fetch(`${this.baseUrl}/Call/`, {
       method: "POST",
       headers: {
@@ -34,7 +38,8 @@ export class PlivoProvider implements ITelephonyProvider {
         hangup_url: statusCallbackUrl,
         hangup_method: "POST",
         ring_timeout: 45,
-        time_limit: 3600
+        time_limit: 3600,
+        krisp_noise_suppression: true
       })
     });
 

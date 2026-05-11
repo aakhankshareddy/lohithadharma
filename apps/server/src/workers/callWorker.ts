@@ -3,6 +3,7 @@ import { prisma } from "../db/prisma.js";
 import { createTelephonyProviderFromCredential } from "../services/telephony/TelephonyFactory.js";
 import { env } from "../config/env.js";
 import { resolveTelephonyCredential } from "../services/credentials/CredentialResolver.js";
+import { prewarmWelcomeAudio } from "../websocket/MediaBridgeServer.js";
 
 export interface CallJobData {
   callId: string;
@@ -47,11 +48,17 @@ callQueue.process(5, async (job) => {
       throw new Error(`No from-number available for ${provider} — configure one in Settings → Telephony.`);
     }
 
-    // Dial the candidate. The welcome message is NOT pre-synthesized — it is
-    // streamed live from the TTS provider once the Plivo media WebSocket
-    // connects (see MediaBridgeServer.streamWelcomeMessage).
+    // Dial the candidate. While the phone rings (typically 3–20 s) we
+    // pre-render the welcome audio in the background so the candidate hears
+    // it within ~500 ms of pickup instead of waiting 3–4 s for a cold TTS
+    // handshake. See prewarmWelcomeAudio for why.
     const telephonyProvider = createTelephonyProviderFromCredential(telephonyCred);
     const result = await telephonyProvider.makeOutboundCall({ to, from: fromNumber, callId, mediaStreamUrl });
+
+    // Fire-and-forget — must NOT block this worker's success path. Errors are
+    // logged inside prewarmWelcomeAudio; the bridge still works without the
+    // cache (falls back to live streaming on miss).
+    void prewarmWelcomeAudio(agentId);
 
     // Store the provider's call ID for webhook correlation
     await prisma.call.update({

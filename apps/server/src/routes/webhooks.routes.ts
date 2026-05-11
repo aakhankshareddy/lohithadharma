@@ -57,6 +57,24 @@ webhookRoutes.post(
     const answeredTime = body.AnsweredTime ? new Date(parseInt(body.AnsweredTime) * 1000) : undefined;
     const endTime = body.EndTime ? new Date(parseInt(body.EndTime) * 1000) : new Date();
 
+    // Production diagnostic — when a call ends unexpectedly we need to know
+    // exactly why. Plivo populates HangupCause / HangupSource on terminal
+    // events ("NORMAL_CLEARING", "CALLER_HANGUP", "CALLEE_HANGUP", etc.).
+    // No secrets are logged.
+    console.log(
+      `[webhook/plivo/status] CallUUID=${providerCallId} ` +
+      `Event=${body.Event ?? "-"} ` +
+      `CallStatus=${plivoStatus || "-"} ` +
+      `HangupCause=${body.HangupCause ?? "-"} ` +
+      `HangupSource=${body.HangupSource ?? "-"} ` +
+      `Duration=${body.Duration ?? "-"} ` +
+      `BillDuration=${body.BillDuration ?? "-"} ` +
+      `AnsweredTime=${body.AnsweredTime ?? "-"} ` +
+      `EndTime=${body.EndTime ?? "-"} ` +
+      `Direction=${body.Direction ?? "-"} ` +
+      `From=${body.From ?? "-"} To=${body.To ?? "-"}`
+    );
+
     const statusMap: Record<string, string> = {
       answered: "in-progress",
       "in-progress": "in-progress",

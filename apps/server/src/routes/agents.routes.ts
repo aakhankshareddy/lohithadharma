@@ -498,7 +498,29 @@ agentRoutes.post(
       return;
     }
 
-    // Create a Call record
+    // Reject only RECENT duplicates. A non-terminal call older than 90s is an
+    // orphan from a crashed session or a missed Plivo status webhook — those
+    // must not block new dials. A boot-time sweep also cleans stale orphans,
+    // but this guard is the runtime safety net.
+    const DUPLICATE_WINDOW_MS = 90_000;
+    const recentCutoff = new Date(Date.now() - DUPLICATE_WINDOW_MS);
+    const inFlight = await prisma.call.findFirst({
+      where: {
+        agentId: agent.id,
+        targetPhone: phoneNumber,
+        status: { in: ["queued", "ringing", "in-progress"] },
+        createdAt: { gte: recentCutoff }
+      },
+      orderBy: { createdAt: "desc" }
+    });
+    if (inFlight) {
+      res.status(409).json({
+        message: `A call to ${phoneNumber} is already in progress (status=${inFlight.status}). Wait for it to finish before dialing again.`,
+        callId: inFlight.id
+      });
+      return;
+    }
+
     const call = await prisma.call.create({
       data: {
         organizationId: req.auth!.organizationId,
