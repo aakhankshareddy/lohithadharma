@@ -124,7 +124,7 @@ function buildAgentCreateInput(payload: Record<string, unknown>) {
     responseRate: readTrimmedString(payload.responseRate, "Balanced"),
     telephonyProvider: readProvider(payload.telephonyProvider, "plivo", TELEPHONY_PROVIDERS),
     telephonyCredentialId: readNullableString(payload.telephonyCredentialId) ?? null,
-    endpointingMs: Math.max(0, Math.round(readNumber(payload.endpointingMs, 100))),
+    endpointingMs: Math.max(0, Math.round(readNumber(payload.endpointingMs, 400))),
     linearDelayMs: Math.max(0, Math.round(readNumber(payload.linearDelayMs, 200))),
     userOnlineDetection: readBoolean(payload.userOnlineDetection, false),
     userOnlinePrompt: readNullableString(payload.userOnlinePrompt),
