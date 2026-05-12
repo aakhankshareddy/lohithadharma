@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { Link, Navigate, useNavigate } from "react-router-dom";
+import axios from "axios";
 import { Button } from "@/components/ui/Button";
 import { Card } from "@/components/ui/Card";
 import { Input } from "@/components/ui/Input";
@@ -33,8 +34,12 @@ export default function LoginPage() {
 
       setSession(response.data.user, response.data.token);
       navigate("/dashboard", { replace: true });
-    } catch {
-      setError("Unable to sign in right now.");
+    } catch (error) {
+      if (axios.isAxiosError(error)) {
+        setError(error.response?.data?.message ?? "Unable to sign in right now.");
+      } else {
+        setError("Unable to sign in right now.");
+      }
     } finally {
       setIsSubmitting(false);
     }

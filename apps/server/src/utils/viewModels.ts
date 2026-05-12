@@ -107,6 +107,7 @@ interface CallEntity {
   startedAt: Date;
   durationSeconds: number | null;
   summaryText: string | null;
+  errorMessage: string | null;
   targetName: string | null;
   targetPhone: string | null;
   student: StudentEntity | null;
@@ -318,6 +319,7 @@ export function mapCall(call: CallEntity) {
     provider: call.telephonyProvider as "plivo" | "exotel",
     startedAt: formatRelativeTime(call.startedAt),
     summary: call.summaryText ?? "",
+    errorMessage: call.errorMessage ?? "",
     transcript: call.turns.map((turn) => ({
       speaker: turn.speaker === "assistant" ? ("Bot" as const) : ("Candidate" as const),
       text: turn.text

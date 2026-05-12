@@ -1,11 +1,11 @@
-app = "nxtwave-screening"
+app = "lohitha-aiscreeningcalls"
 primary_region = "iad"
 
 [build]
 
 [env]
   PORT = "8080"
-  NODE_ENV = "development"
+  NODE_ENV = "production"
 
 [http_service]
   internal_port = 8080

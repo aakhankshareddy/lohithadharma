@@ -25,8 +25,9 @@ export function createApp() {
   const allowedOrigins = [
     "http://localhost:5173",
     "http://localhost:3000",
-    env.SERVER_URL
-  ].filter(Boolean);
+    env.SERVER_URL,
+    env.APP_URL
+  ].filter((origin): origin is string => Boolean(origin));
 
   app.use(cors({
     origin: isProduction

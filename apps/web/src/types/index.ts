@@ -94,6 +94,7 @@ export interface CallRecord {
   provider: TelephonyProvider;
   startedAt: string;
   summary: string;
+  errorMessage: string;
   transcript: Array<{ speaker: "Bot" | "Candidate"; text: string }>;
 }
 

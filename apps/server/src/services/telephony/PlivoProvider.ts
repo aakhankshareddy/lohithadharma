@@ -1,5 +1,6 @@
 import { env } from "../../config/env.js";
 import type { ITelephonyProvider, OutboundCallRequest } from "./ITelephonyProvider.js";
+import { assertPublicWebhookBaseUrl } from "./publicUrl.js";
 
 export class PlivoProvider implements ITelephonyProvider {
   private authId: string;
@@ -17,6 +18,8 @@ export class PlivoProvider implements ITelephonyProvider {
   }
 
   async makeOutboundCall(request: OutboundCallRequest): Promise<{ providerCallId: string }> {
+    assertPublicWebhookBaseUrl(env.SERVER_URL, "plivo");
+
     const answerUrl = `${env.SERVER_URL}/api/webhooks/plivo/answer/${request.callId}`;
     const statusCallbackUrl = `${env.SERVER_URL}/api/webhooks/plivo/status`;
 

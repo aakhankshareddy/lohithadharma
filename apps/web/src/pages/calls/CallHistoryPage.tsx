@@ -240,6 +240,16 @@ export default function CallHistoryPage() {
                 </div>
               ) : null}
 
+              {selectedCall.errorMessage ? (
+                <div className="ch-transcript__section">
+                  <div className="ch-transcript__section-title">
+                    <FileText size={14} />
+                    <span>Failure Reason</span>
+                  </div>
+                  <div className="ch-transcript__summary">{selectedCall.errorMessage}</div>
+                </div>
+              ) : null}
+
               {/* Transcript */}
               <div className="ch-transcript__section">
                 <div className="ch-transcript__section-title">

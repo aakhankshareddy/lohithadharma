@@ -1,5 +1,6 @@
 import { env } from "../../config/env.js";
 import type { ITelephonyProvider, OutboundCallRequest } from "./ITelephonyProvider.js";
+import { assertPublicWebhookBaseUrl } from "./publicUrl.js";
 
 export class ExotelProvider implements ITelephonyProvider {
   private accountSid: string;
@@ -21,6 +22,8 @@ export class ExotelProvider implements ITelephonyProvider {
   }
 
   async makeOutboundCall(request: OutboundCallRequest): Promise<{ providerCallId: string }> {
+    assertPublicWebhookBaseUrl(env.SERVER_URL, "exotel");
+
     const statusCallbackUrl = `${env.SERVER_URL}/api/webhooks/exotel/status`;
 
     const body = new URLSearchParams({
